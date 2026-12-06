@@ -7,7 +7,7 @@
 // The kit's flags begin --baker-, so they never take a name the game's own flags use; any
 // other flag is the game's.
 //
-//   check [--baker-strict-views]   baker.check/1.5 JSON; exit 1 on an error, a load
+//   check [--baker-strict-views]   baker.check/1.7 JSON; exit 1 on an error, a load
 //                                  problem, a shape error, a missing asset, or a call to an
 //                                  undefined function; a view the game compiled against another
 //                                  layout of its shape is a shape warning, and with
@@ -18,6 +18,12 @@
 //                                  image, for a shipped build to open
 //   reference [--baker-json]       the script vocabulary, as Markdown; --baker-json:
 //                                  {"reference", "tweaks", "shapes"}, Baker's three documents
+//   messages NAME [--baker-json]   what handles the message NAME (each type's native method
+//                                  and each class's script handler, and whether its class
+//                                  declares it) and what sends it (a registered C++ message
+//                                  type, a type's Binder::sends, the host's Context::sends,
+//                                  and each script site check finds), as text; --baker-json:
+//                                  baker.message/1 (tools::write_message_json)
 //   diff [--baker-layer L] [--baker-rows]
 //                                  what layer L (default agent) changes, value by value;
 //                                  --baker-rows: each as a row, (/a.b 1), a layer file holds
@@ -30,7 +36,7 @@
 //                                  --baker-json: the transaction as baker.changes/1
 //   eval [--baker-seed N] [--baker-json] "{command}"...
 //                                  each command's result on the game reset with seed N
-//                                  (default 1); --baker-json: one baker.reply/1.2 line each
+//                                  (default 1); --baker-json: one baker.reply/1.3 line each
 //   sim [--baker-scenario NAME]... [--baker-seed N | --baker-seeds A-B]
 //       [--baker-step-hz N] [--baker-json] [--baker-results DIR]
 //                                  runs the project's scenarios (all, or those named, by

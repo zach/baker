@@ -1,13 +1,13 @@
-# The vocabulary as JSON: `baker.reference/1.6`, `baker.tweaks/1.6`, `baker.shapes/1.8`
+# The vocabulary as JSON: `baker.reference/1.8`, `baker.tweaks/1.6`, `baker.shapes/1.9`
 
 Three documents describe what a program's data and script may say, for editors, agents,
 and other tools that should not scrape the Markdown reference:
 
 | Document | Written by | Library |
 |---|---|---|
-| `baker.reference/1.6` | `baker::tools::write_reference_json(ctx, sink, &session)` | `baker::tools` |
+| `baker.reference/1.8` | `baker::tools::write_reference_json(ctx, sink, &session)` | `baker::tools` |
 | `baker.tweaks/1.6` | `baker::write_json(registry, sink)` | `baker::data` |
-| `baker.shapes/1.8` | `baker::shape::write_json(shapes, sink)` | `baker::shape` |
+| `baker.shapes/1.9` | `baker::shape::write_json(shapes, sink)` | `baker::shape` |
 
 They are separate so that a data-only program can write its tweaks and the script library
 does not depend on shapes. A tool that wants all three can wrap them in one object.
@@ -29,16 +29,17 @@ They follow [`check`'s rules](check-json.md#stability):
   or changed only with a new major version.
 - **Numbers.** Ranges and steps are written as Baker prints floats (`0.5`, `10.0`).
 
-## `baker.reference/1.6`
+## `baker.reference/1.8`
 
 | Field | Contents |
 |---|---|
-| `schema` | `"baker.reference/1.6"` |
+| `schema` | `"baker.reference/1.8"` |
 | `functions` | every function with at least one overload |
 | `types` | every native type made known to the Context |
 | `script_classes` | classes only script defined (`{class Name ...}` with no native type) |
 | `globals` | documented globals: `name`, `doc` |
 | `objects` | the objects added to the Context under a name (`ctx.add(object, "clock")`, `{new Class name}`) when it is written: `name`, and `type` as `types` or `script_classes` names it (1.1) |
+| `messages` | the message registry: what C++ sends, sorted by `name`, then `type` (1.7, below) |
 | `packs` | given a session: as in `check`'s JSON (`name`, `level`, `file`, `requires`, `owners`, `for`, `stage`) |
 | `origins` | given a session: `tool`, `source`, `file` for each file a tool generated |
 | `defines` | given a session: the flags the build ran with, as `check`'s JSON lists them, so an editor can grey out the sections they rule out (1.5) |
@@ -52,6 +53,11 @@ They follow [`check`'s rules](check-json.md#stability):
 - `usage`: how a special form is written, one string a form, the whole call
   (`"{wait_for seconds}"`); `[]` for a function whose parameters say it (1.6).
 - `file` and `line`: where a script function is defined; `""` and `0` for a native one.
+- `cost`: a native's declared cost in steps (`FuncRef::cost`), or `null` when it declares
+  itself unbounded (`FuncRef::cost_unbounded`); absent for the default, one step a call
+  (1.8).
+- `evaluates_once`: `true` when a native that takes raw arguments declares it evaluates
+  each at most once (`FuncRef::evaluates_once`); absent otherwise (1.8).
 - `overloads`. Each overload has:
   - `params`, each with `type`, `kind` (`"value"`, `"raw"`, `"optional"` or `"rest"`),
     `raw` (passed unevaluated) and `values`: Baker's type of each value the parameter reads,
@@ -72,6 +78,9 @@ editor, a CI job) can register each function from its overloads with
   holds its `type`, `kind` and `raw`, written as the reference writes them.
 - `check` then counts arguments and checks literal argument types as it would against the
   game's own functions. A stub stays a stub when its status is set on the returned `FuncRef`.
+- Set `cost`, `cost_unbounded()` and `evaluates_once()` on the returned `FuncRef` as the
+  reference gives them, and `cost_bound` bounds script against the game's natives as the
+  game itself would (1.8).
 - A declared function has no body: calling it fails.
 - The types `declare` can check are Baker's own (`int` and the other integer names, `float`,
   `float32`, `bool`, `symbol`, `string`, `name`, `array`, `value`, `unevaluated`,
@@ -90,13 +99,16 @@ editor, a CI job) can register each function from its overloads with
   first, as a native's is.
 - **Types and objects.** `tools::declare_type(ctx, name, bases, methods)` declares a type from
   its entry in `types`: its bases (each a type the Context already knows, so declare bases
-  first) and each method as a `MethodDescription`, a name and its overloads.
+  first) and each method as a `MethodDescription`, a name, its overloads and its `message`
+  (1.7: so `check` counts a typed handler as declared, as the game does).
   `tools::declare_object(ctx, name, type)` declares an entry of `objects`. `check` then holds
   `{tank fire 3}` to the type's methods and its bases' as it would for the game: a wrong
   argument count or literal type is an error, and a method the type does not have is in
   `demand`. Neither runs: a call on a declared object fails as a call on an undefined name
   does. A description it cannot hold (an unknown base or type, a parameter type with no
   `values`, a name already taken) is an error naming the type, method or object.
+- **Messages.** `ctx.sends(name)` for each entry of `messages` tells `check` that C++ sends
+  it, so a declared message the game sends is not reported as one nothing sends (1.7).
 - **The data's own vocabulary** comes from the load, not the reference:
   `session.macro_definitions()` lists every macro the session's reads defined, with its
   file and line, and `tools::script_functions(session.autorun())` lists every `{func}` the load's
@@ -105,11 +117,35 @@ editor, a CI job) can register each function from its overloads with
   `tools::script_functions(cfg.autorun().items())`,
   since a Config keeps its enabled file layers' commands apart from its sessions.
 
-**A type** has `name`, `bases`, `methods`, `properties` and `handlers`.
+**A type** has `name`, `bases`, `methods`, `properties`, `handlers`, `handles` and `sends`.
 - A method has `name`, `status`, `replacement`, `doc`, `message` (the typed message it
   answers, or `""`) and `overloads`.
 - A property has `name`, `type` and `doc`.
 - `handlers` names the script handlers that `{class}` or `{extend}` attached.
+- `handles` names the messages the type declares, sorted: its `(@handles ...)` and its typed
+  handlers; `null` when no `{class}` or `{extend}` of it has a `(@handles ...)`
+  ([declaring](language.md#declaring-the-messages-a-class-handles-handles)) (1.7).
+- `sends` names the messages it declares it sends from C++ (`Binder<T>::sends`, its bases'
+  included), sorted (1.7).
+
+**A script class** has `name`, `handlers` and `handles`, as a type's (`handles` 1.7).
+
+**A message** (1.7) is one entry of the message registry: a C++ message type registered with
+`Context::add_message<M>`, bound as a typed handler (`on<M>`) of a type the Context knows, or
+named by a type's `Binder<T>::sends`; or a name sent without a type (`Binder<T>::sends("name")`,
+`Context::sends("name")`), which a message type of the same name replaces. It has:
+- `name`;
+- `type`: the C++ message type, or `""`;
+- `fields`: its fields, as an overload's `params`; `[]` for a name sent without a type;
+- `doc`: `add_message`'s, or `""` (and always `""` in a shipping build);
+- `handled_by`: each type with a native method of that name (`"from": "native"`) and each
+  class with a script handler of it (`"script"`), sorted by `type`, then `from`, with
+  `declared`: true for a typed handler (its binding declares it) and for a name its class's
+  `(@handles ...)` or a base's lists.
+
+Who sends a message from script is not here: it needs the data, which the reference does not
+read. [Check's report](check-json.md) lists those sites (`sends`), and the kit's
+[`messages NAME`](tools.md#messages) shows both for one message.
 
 ## `baker.tweaks/1.6`
 
@@ -197,7 +233,7 @@ An element type that is neither Baker's nor given its values is refused by `add`
 tweak. A `ParamDescription` takes the same `.element`, and `check` holds a literal list
 argument to it, for a native's parameter too, unless an element is evaluated.
 
-## `baker.shapes/1.8`
+## `baker.shapes/1.9`
 
 `shapes` lists every shape in the set, by name. Each one has:
 
@@ -229,4 +265,5 @@ Each field has these entries:
 | `view` | whether the field is in its shape's C++ view; `false` for `(@view no)` (added in 1.6) |
 | `cxx`, `cxx_name` | the member's C++ type and name when `(@cxx T)` or `(@cxx_name N)` gives one; `""` otherwise (added in 1.6) |
 | `renamed_from` | the names the field had, `(@renamed_from ...)`, in the order declared; `[]` for none (added in 1.7) |
+| `whole` | whether the field is `(@whole)`: one value to the layers, which a layer that writes it replaces ([language.md](language.md#a-field-that-is-one-value-whole)) (added in 1.9) |
 | `file`, `line` | where the field is declared |

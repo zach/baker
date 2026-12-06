@@ -97,6 +97,18 @@ public:
     [[nodiscard]] ObjectBase* self() const noexcept { return self_; }
     // An error naming this function and located at this call.
     [[nodiscard]] Error error(std::string_view message, ErrorCode code = ErrorCode::Type) const;
+    // Charges the evaluation `steps` more, for work that grows with the data: a native that
+    // walks 10,000 entries spends 10,000, so a budget bounds it as it bounds script. Fails as
+    // a call does when they are not there: a Limit error naming the budget, located at this
+    // call, to be returned. Nothing with BAKER_STEP_BUDGET off.
+    [[nodiscard]] Expected<void> spend(uint64_t steps) const;
+    // Registers the undo of a change this native made, for an atomic evaluation
+    // (EvalLimits::atomic): `undo(user, true)` runs if it fails, in its turn among the
+    // evaluation's other undos, newest first; `undo(user, false)` when the outermost atomic
+    // evaluation succeeds, to release `user`. Called exactly once: outside an atomic
+    // evaluation, at once, with false.
+    using Rollback = void (*)(void* user, bool undo);
+    void on_rollback(Rollback undo, void* user) const;
 
     // `first` is the index in `command` of the first argument: 1 for {f ...}, 2 for
     // {object method ...}.
@@ -176,7 +188,7 @@ struct Var {};  // tag for Raw<Var>
 template <>
 class Raw<Var> {
 public:
-    Raw(Node* cell, Symbol name) noexcept : cell_(cell), name_(name) {}
+    Raw(Context& ctx, Node* cell, Symbol name) noexcept : cell_(cell), name_(name), ctx_(&ctx) {}
     Raw(Context& ctx, const Array& property) noexcept : ctx_(&ctx), property_(&property) {}
     [[nodiscard]] bool is_property() const noexcept { return property_ != nullptr; }
     // The variable's name; empty for a property.
@@ -693,11 +705,30 @@ public:
     }
     // `replacement` names what to use instead of a Deprecated function.
     FuncRef& status(Status status, Symbol replacement = {});
+    // The steps a call spends, in place of one, charged before it runs: a native that does
+    // the work of many calls (a path search, a sort) costs what it does, and cost_bound
+    // counts the same. A native's arguments still spend their own steps. Kept in shipping.
+    FuncRef& cost(uint32_t steps);
+    // For cost_bound: no bound can be known, because the native calls back into script,
+    // evaluates a raw argument more than once, or spends (Args::spend) what its data says.
+    // A call still spends its cost, plus what it spends.
+    FuncRef& cost_unbounded();
+    // For cost_bound: a native that takes its arguments raw (Raw<...>, Args) evaluates each
+    // at most once, so its bound is its cost plus its arguments'. Without it (or a cost),
+    // such a native is unbounded.
+    FuncRef& evaluates_once();
 
 private:
     void set_doc(std::string_view text);
     void set_usage(std::string_view text);
     void* f_;
+};
+
+// The most steps a call can spend, before it runs (cost_bound).
+struct CostBound {
+    bool bounded = false;
+    uint64_t steps = 0;  // when bounded: no run spends more
+    Error why;           // when not: the first reason, located at the call that gives it
 };
 
 // The result of baker::check (below).
@@ -719,6 +750,28 @@ struct CheckReport {
     List<Repeat> repeats;  // subtrees repeated across the trees of one call (repeats.hpp)
     // Informational, never an error: each pack that declares fewer than two owners.
     List<Error> findings;
+    // Every command the trees send to an object, {object name ...}, by the name sent: the
+    // object named, made by {new}, a variable, $this, or a command's result. `by` is the
+    // class whose handler holds the command, or the function, or empty at a file's top.
+    struct SendSite {
+        Symbol file;
+        int32_t line = 0;
+        Symbol by;
+    };
+    struct Send {
+        Symbol name;
+        List<SendSite> sites;
+    };
+    List<Send> sends;  // in order of first appearance
+    // Under CheckOptions::costs: each script function the trees define ({func}, {override}),
+    // in order of first appearance, with its bound (cost_bound) and where it is defined.
+    struct Cost {
+        Symbol name;
+        Symbol file;
+        int32_t line = 0;
+        CostBound bound;
+    };
+    List<Cost> costs;
     // Filled by the host, not by check: what loading the data reported (a file that did not
     // parse, an #autorun command that failed), and its shape check (baker::shape, which this
     // library does not depend on). A shape warning is a field no shape declares.
@@ -755,7 +808,33 @@ struct CheckOptions {
     // A call to a function nothing defines fails the check (CheckReport::ok), unless the
     // function is declared a stub: an agent's or CI's gate, where it is nearly always a typo.
     bool unresolved_fails = false;
+    // The report lists each script function the trees define with its cost_bound
+    // (CheckReport::costs).
+    bool costs = false;
 };
+
+// The most steps a call of `function` with arguments that cost nothing, or an evaluation of
+// `command`, can spend: in the run-time count's own units (Context::set_step_budget), so no
+// run spends more. It reads what check reads, the Context's registrations and then the
+// definitions in `trees` over them (and the session's #shape rules, from options.packs), and
+// evaluates nothing: a mod loader can bound a script before running it. Per command: a
+// literal, a $variable or a [property] costs nothing; a call costs its function's cost
+// (FuncRef::cost) plus its arguments; {if} its condition and the larger branch; a script
+// function or handler its arguments plus its body, each body bounded once; a message one step,
+// its arguments, and the largest handler or method it can reach, of the object's class, or,
+// for an object computed at run time ({$x hit 3}), of every class; a task's body runs later,
+// on its own count. Unbounded, with the reason and where: a call back to a function on the
+// current path (recursion), a name nothing defines, a native declared cost_unbounded(), a
+// native that takes its arguments raw and declares neither evaluates_once() nor a cost, or a
+// bound past 2^63. The bound holds for the definitions as they stand: a later {func},
+// {extend} or run_autorun can change it. A native that sends messages from C++ counts only
+// its own cost: declare what that costs, or cost_unbounded().
+[[nodiscard]] CostBound cost_bound(const Context& ctx, Symbol function,
+                                   const CheckOptions& options = {},
+                                   std::span<const Array* const> trees = {});
+[[nodiscard]] CostBound cost_bound(const Context& ctx, const Node& command,
+                                   const CheckOptions& options = {},
+                                   std::span<const Array* const> trees = {});
 
 // Writes the report: errors, warnings, the demand report, repeats, then findings, one each.
 // <baker/std_interop.hpp> has to_string(report).
@@ -818,6 +897,30 @@ inline constexpr bool kStepBudget = false;
 inline constexpr bool kStepBudget = true;
 #endif
 
+// A budget for one evaluation: Context::eval, Context::run, eval_request. The evaluation
+// runs on at most `steps` steps, and on no more than the Context has left (steps_left()):
+// what it spends comes off the Context's count too, so a budget for one mod's command nests
+// inside a budget for the frame. When this budget is what runs out, the call fails with a
+// Limit error and the step hook is not asked: it is a hard limit. When the Context's runs
+// out first, the hook is asked as for any call. Either way the Context keeps what it had
+// beyond this budget, so the next call runs.
+//
+// `atomic`: when the evaluation fails, for running out of steps or any other error, the
+// script changes it made are undone, newest first, and the Context is as it was before it
+// began: stores to variables no call of it bound, property and parameter values set on
+// script objects and objects' loose parameters, objects it made with {new} (removed and
+// destroyed) and its {delete}s (dropped), its {func}, {override}, {class} and {extend}
+// definitions, and the tasks it spawned (cancelled); a task it cancels is cancelled when it
+// succeeds. A native undoes its own changes through Args::on_rollback. What native code did
+// to the host's own state, a typed property's setter included, stays the host's to undo.
+// Without `atomic` nothing is recorded; with it each change records one entry, in storage
+// the Context reuses. Atomic evaluations nest: an inner one that fails undoes only its own
+// changes, and one that succeeds leaves them to the outer one.
+struct EvalLimits {
+    uint64_t steps = UINT64_MAX;  // Context::kUnlimitedSteps
+    bool atomic = false;
+};
+
 class Context {
 public:
     // Everything the Context keeps comes from `allocator`, which must outlive it.
@@ -832,6 +935,8 @@ public:
 
     // A Command runs its function, a Var reads its variable, anything else is itself.
     [[nodiscard]] Expected<Node> eval(const Node& node);
+    // As eval, on at most `limits.steps` steps (EvalLimits).
+    [[nodiscard]] Expected<Node> eval(const Node& node, const EvalLimits& limits);
     // Parses `text` and evaluates each top-level node in order, returning the last value
     // (Int 0 if there is none). The entry point for consoles and remote commands. The
     // text's tree is built in an arena from the Context's allocator: a value kept from the
@@ -855,6 +960,8 @@ public:
     void sync();
     // Evaluates each node of `nodes` in order and returns the last value: runs a script.
     [[nodiscard]] Expected<Node> run(std::span<const Node> nodes);
+    // As run, on at most `limits.steps` steps for all of `nodes` (EvalLimits).
+    [[nodiscard]] Expected<Node> run(std::span<const Node> nodes, const EvalLimits& limits);
 
     // --- Functions. ---
 
@@ -922,6 +1029,16 @@ public:
     // Makes T known before any T is added: for {class T ...}, {new T}, and the reference.
     template <class T>
     void add_type();
+    // The message registry: what C++ sends, for check and the reference. Registration only:
+    // sending a message never reads it. add_message<M> registers message type M (object.hpp):
+    // its name, its fields' types, `doc`, and that C++ sends it. Each typed handler (on<M>)
+    // of a type this Context knows registers M too, and so does a type's Binder::sends.
+    // Registering M again replaces its doc. A shipping build keeps no doc.
+    template <class M>
+    void add_message(std::string_view doc = {});
+    // Declares that the host sends `name` from C++ without a message type: its own loop's
+    // `call(object, "tick")`.
+    void sends(Symbol name);
     // Sends {object method args...}: script handlers, then native methods, then the
     // methods every object has (object.hpp). With up to 8 arguments, a message's most
     // fields, the command comes from the Context's own, reused once warm; with more, each
@@ -938,20 +1055,25 @@ public:
     void set_stack_budget(size_t bytes) noexcept;
 
     // The execution budget: every call (of a native or script function, or a message to an
-    // object) spends one step, so the count is the same on every run of the same script, as
-    // a replay or a headless simulation needs. Script has no loop that is not a call, so a
-    // runaway {func} from a mod or a live overlay spends it too. When the last step is
-    // spent, the hook, if set, is asked for more: it returns how many it grants (it may check
-    // the time, or sample the call stack, as a profiler would), and 0 ends the call that ran
-    // out with a Limit error, which unwinds as any error does. The hook sees steps_left() at
-    // 0, and its grant adds to a budget it sets; a call it makes cannot ask it again. Without
-    // a hook the call fails at once. The steps left stay at 0 until set again, so the scripts
-    // that follow fail too: set them once a frame, or before each command a console runs. A
-    // Scheduler's tick stops there: the task that ran out has the error, and the tasks after
-    // it run at the next tick, in order. The default,
-    // kUnlimitedSteps, is never spent in practice. Costs one decrement a call; a build with
-    // BAKER_STEP_BUDGET off (kStepBudget false) compiles the check out, and then
-    // set_step_budget and set_step_hook do nothing and steps_left is kUnlimitedSteps.
+    // object) spends one step, or a native's declared cost (FuncRef::cost) and what it spends
+    // for its data (Args::spend), so the count is the same on every run of the same script,
+    // as a replay or a headless simulation needs. Script has no loop that is not a call, so a
+    // runaway {func} from a mod or a live overlay spends it too. When a call needs more than
+    // is left, the hook, if set, is asked for more: it returns how many it grants (it may
+    // check the time, or sample the call stack, as a profiler would), and too few end the
+    // call with a Limit error naming the budget ("the step budget of 10000 ran out", grants
+    // included), which unwinds as any error does. The hook sees steps_left(), what is left,
+    // and its grant adds to a budget it sets; a call it makes cannot ask it again. Without a hook
+    // the call fails at once. The steps left stay at 0 until set again, so the scripts that
+    // follow fail too: set them once a frame, or before each command a console runs, or give
+    // each evaluation its own budget (EvalLimits), which leaves the Context's count usable.
+    // A Scheduler's tick stops there: the task that ran out has the error, and the tasks
+    // after it run at the next tick, in order. The default, kUnlimitedSteps, is never
+    // spent in practice. Inside an evaluation with EvalLimits, steps_left() is what that
+    // evaluation may still spend, and set_step_budget sets the Context's count beneath it.
+    // Costs a compare and a subtract a call; a build with BAKER_STEP_BUDGET off (kStepBudget false)
+    // compiles the check out, and then set_step_budget and set_step_hook do nothing,
+    // steps_left is kUnlimitedSteps and EvalLimits::steps is not enforced.
     static constexpr uint64_t kUnlimitedSteps = UINT64_MAX;
     using StepHook = uint64_t (*)(void* user, Context& ctx);
     void set_step_budget(uint64_t steps) noexcept;
@@ -1016,6 +1138,8 @@ private:
     // func(), out of line: everything a binding does but describe itself.
     [[nodiscard]] Expected<FuncRef> add_native(Symbol name, const detail::NativeDesc& native);
     void add_type(const detail::TypeRecord& type);
+    void add_message_record(Symbol name, std::string_view type,
+                            std::span<const detail::ParamInfo> fields, std::string_view doc);
     [[nodiscard]] Error resolve_error(const Node& object, std::string_view type) const;
 
     Impl* impl_;
@@ -1062,13 +1186,15 @@ void check(const Config& cfg, const Context& ctx, CheckReport& report,
 [[nodiscard]] Callback<void(const ValidatorStack& stack, const Callback<void(const Error&)>& warn)>
 check_validator(const Context& ctx, const CheckOptions& options = {});
 
-// Evaluates one line from a tool and writes one line of JSON (schema baker.reply/1.2,
+// Evaluates one line from a tool and writes one line of JSON (schema baker.reply/1.3,
 // docs/reply-json.md). A request is (ID {command}), its ID an int, symbol or string that
 // the reply echoes; any other line is evaluated whole, with a null id, as eval(text) would.
 // The reply holds the result's printed form ("text", the authority) and a JSON projection
-// of it ("value"), or the error with its script stack. Never fails: a line that does not
-// parse gets an error reply.
-void eval_request(Context& ctx, std::string_view line, TextSink reply);
+// of it ("value"), or the error with its script stack, and the steps the request spent
+// ("steps"). The request runs within `limits` (EvalLimits), atomic if they say so. Never
+// fails: a line that does not parse gets an error reply.
+void eval_request(Context& ctx, std::string_view line, TextSink reply,
+                  const EvalLimits& limits = {});
 
 // --- Template definitions. ---
 

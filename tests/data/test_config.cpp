@@ -1417,3 +1417,37 @@ TEST_CASE("cache_drop_metadata: the caches a bake writes hold no metadata") {
     CHECK(cache_bytes.find("SHAPE_NOTE") == std::string::npos);
     CHECK(cache_bytes.find("@range") != std::string::npos);
 }
+
+TEST_CASE("a tweak registry is one live Config's; a second binds no tweaks and says so") {
+    TweakRegistry reg;
+    Tweak<int> a{"t.a", 1, {}, reg};
+    Config first({.tweaks = &reg});
+    REQUIRE(first.push_layer("d", parse("(t (a 2))")));
+    CHECK(int(a) == 2);
+    CHECK_FALSE(first.tweaks_refused());
+    {
+        Config second({.tweaks = &reg});
+        CHECK(second.tweaks_refused());
+        CHECK(second.tweak_registry() == nullptr);
+        std::vector<Error> warnings;
+        second.set_warning_handler([&](const Error& e) { warnings.push_back(e); });
+        REQUIRE(warnings.size() == 1);
+        CHECK(warnings[0].message().find("another live Config") != std::string_view::npos);
+        REQUIRE(second.push_layer("d", parse("(t (a 3))")));
+        CHECK(int(a) == 2);  // still the first's
+        CHECK(reg.config() == &first);
+    }
+    CHECK(reg.config() == &first);  // the refused one's end leaves the binding alone
+    REQUIRE(first.push_layer("e", parse("(t (a 4))")));
+    CHECK(int(a) == 4);
+}
+
+TEST_CASE("a registry freed by its Config binds the next one") {
+    TweakRegistry reg;
+    Tweak<int> a{"t.a", 1, {}, reg};
+    { Config first({.tweaks = &reg}); }
+    Config second({.tweaks = &reg});
+    CHECK_FALSE(second.tweaks_refused());
+    REQUIRE(second.push_layer("d", parse("(t (a 5))")));
+    CHECK(int(a) == 5);
+}

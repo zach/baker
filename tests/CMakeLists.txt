@@ -40,6 +40,7 @@ add_executable(baker_data_tests
   data/test_view.cpp
   data/test_record_id.cpp
   data/test_layer_verbs.cpp
+  data/test_whole_merge.cpp
   data/test_declarations.cpp
   data/test_tweaks_json.cpp
   data/test_read_consistent.cpp
@@ -64,9 +65,12 @@ if(BAKER_BUILD_SCRIPT)
   add_executable(baker_script_tests
     script/test_binding.cpp
     script/test_check.cpp
+    script/test_cost_bound.cpp
+    script/test_atomic.cpp
     script/test_debug.cpp
     script/test_eval.cpp
     script/test_fatal.cpp
+    script/test_many_configs.cpp
     script/test_messages.cpp
     script/test_object.cpp
     script/test_script_costs.cpp
@@ -80,7 +84,8 @@ if(BAKER_BUILD_SCRIPT)
                         baker_alloc_counter)
   target_compile_definitions(baker_script_tests PRIVATE
     BAKER_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
-    BAKER_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/corpus")
+    BAKER_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/corpus"
+    BAKER_TEST_SHAPE=$<BOOL:${BAKER_BUILD_SHAPE}>)  # many Configs check a shape
   add_test(NAME baker_script_tests COMMAND baker_script_tests)
 
   # baker::tools: the reference and the JSON a game writes for tools, the layer tools, the
@@ -95,7 +100,8 @@ if(BAKER_BUILD_SCRIPT)
     tools/test_explain.cpp
     tools/test_layers.cpp
     tools/test_reference_json.cpp
-    tools/test_structure.cpp)
+    tools/test_structure.cpp
+    tools/test_whole_tools.cpp)
   target_link_libraries(baker_tools_tests PRIVATE baker::tools baker_doctest_main
                         baker_alloc_counter)
   target_include_directories(baker_tools_tests PRIVATE support)
@@ -142,11 +148,18 @@ if(TARGET baker::host)
 endif()
 
 if(BAKER_BUILD_SHAPE)
-  add_executable(baker_shape_tests shape/test_shape.cpp)
+  add_executable(baker_shape_tests shape/test_shape.cpp shape/test_whole.cpp)
   target_link_libraries(baker_shape_tests PRIVATE baker::shape baker_doctest_main
                         baker_alloc_counter)
   target_compile_definitions(baker_shape_tests PRIVATE BAKER_SHAPE_DIR="${PROJECT_SOURCE_DIR}/tests/shape"
+                             BAKER_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
                              BAKER_TEST_SCRIPT=$<BOOL:${BAKER_BUILD_SCRIPT}>)
+  # White-box: the merge rules a session reads are internal to baker::data.
+  target_include_directories(baker_shape_tests PRIVATE ${PROJECT_SOURCE_DIR}/src support)
+  if(BAKER_USE_EASTL)
+    target_compile_definitions(baker_shape_tests PRIVATE BAKER_USE_EASTL=1)
+    target_link_libraries(baker_shape_tests PRIVATE EASTL)
+  endif()
   add_test(NAME baker_shape_tests COMMAND baker_shape_tests)
 endif()
 
@@ -156,6 +169,15 @@ if(BAKER_BUILD_SCRIPT)
   target_include_directories(baker_alloc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shape/views)
   target_link_libraries(baker_alloc_tests PRIVATE baker::tools baker_doctest baker_alloc_counter)
   add_test(NAME baker_alloc_tests COMMAND baker_alloc_tests)
+
+  # Evaluation is a function of its inputs: a corpus under two allocators, on two
+  # threads, in two processes that intern names in different orders, byte for byte.
+  add_executable(baker_determinism determinism/determinism.cpp)
+  target_link_libraries(baker_determinism PRIVATE baker::tools)
+  add_test(NAME baker_determinism COMMAND ${CMAKE_COMMAND}
+    -DEXE=$<TARGET_FILE:baker_determinism>
+    -DOUT=${CMAKE_CURRENT_BINARY_DIR}
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/determinism/check_determinism.cmake)
 endif()
 
 # Spec §7: a Tweak<float> read is a single load. Checked in the generated assembly with

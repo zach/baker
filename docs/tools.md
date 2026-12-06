@@ -253,6 +253,7 @@ writes the output to a file instead, or `CommandHooks::output` routes it.
 | [`assets`](#assets) | Lists every asset the merged stack names |
 | [`bake`](#bake) | Writes the contract layers and the baked tables as one stack image |
 | [`reference`](#reference) | Writes the script vocabulary |
+| [`messages`](#messages) | Says what handles one message and what sends it |
 | [`diff`](#diff) | Shows what a layer changes, value by value |
 | [`promote`](#promote) | Shows or writes what promoting one layer into another writes |
 | [`eval`](#eval) | Runs script commands on the game reset with a seed |
@@ -287,6 +288,51 @@ compiler lays them out.
 `reference [--baker-json]` writes the script vocabulary as Markdown. With `--baker-json` it
 writes one object, `{"reference", "tweaks", "shapes"}`, holding
 [the three documents](reference-json.md).
+
+#### `messages`
+
+`messages NAME [--baker-json]` says what handles the message NAME and what sends it, for a
+person at a shell asking "what listens to `damage`?". It loads the stack as `check` does
+(`#autorun` run, so the classes are there) and checks the data, the project's scenarios and
+objectives and `extra_trees` to find the script senders.
+
+```
+$ mygame messages alarm
+'alarm'
+  C++ type AlarmMsg (int32): Raised by a sensor.
+handled by
+  Guard: native
+  Turret: script
+sent by
+  C++: the message type AlarmMsg
+  C++: type Sensor
+  script: data/agent.dta:2 (Turret)
+```
+
+- **Handled by:** each type with a C++ method of that name (`native`), and each class with a
+  script handler of it (`script`), by type name; `, not declared` follows one whose class has
+  a `(@handles ...)` that does not list it ([declaring](language.md#declaring-the-messages-a-class-handles-handles)).
+  A typed handler (`on<M>`) is declared by its binding.
+- **Sent by:** each C++ message type of that name the game registered
+  (`Context::add_message<M>`, or a typed handler), each type that declares it sends it
+  (`Binder<T>::sends`), the host itself (`Context::sends`), then each script site, with the
+  class or function that holds it ([who sends](cookbook.md#events-in-data-who-handles-and-who-sends)).
+- A name nothing handles or sends says so (`handled by nothing`, `sent by nothing`); the exit
+  status is still 0. Without NAME, it exits 2.
+
+With `--baker-json` it writes one `baker.message/1` object, on one line:
+
+| Field | Contents |
+|---|---|
+| `schema` | `"baker.message/1"` |
+| `name` | the message |
+| `types` | each C++ message type of that name: `type`, `fields` (as an overload's `params` in [the reference](reference-json.md)), `doc` |
+| `handled_by` | as the reference's `messages[].handled_by`: `type`, `from` (`"native"` or `"script"`), `declared` |
+| `sent_by` | each sender: `from` (`"registry"`, a registered message type, `by` its C++ type; `"type"`, `by` the type that declares it; `"host"`; or `"script"`, `by` the class or function, `""` at a file's top), and `file` and `line` (a script site's; `""` and `0` otherwise) |
+
+The same is in the documents a tool already reads: `messages` in the reference, `sends` in
+[check's report](check-json.md). The kit writes it with `tools::message_report` and
+`tools::write_message_json` (`<baker/tools/reference.hpp>`), which an editor can call too.
 
 #### `diff`
 
@@ -349,7 +395,8 @@ project's directory. Before the layout it spells each field by its shape's name 
 uses a name the shape lists in `(@renamed_from ...)`.
 
 - `--baker-mint-ids TABLE` first writes an `(@id ...)` into each record of TABLE that has none,
-  or repeats another's, in the layer that declares the record.
+  or repeats another's, in the layer that declares the record. A TABLE inside a `(@whole)` field
+  is refused: its children are one value, not records.
 - `--baker-check` changes nothing and exits 1, listing each file that would change, for CI and
   a pre-commit hook.
 - `--baker-json` changes nothing and writes each file's edits as

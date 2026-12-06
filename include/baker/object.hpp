@@ -174,6 +174,21 @@ using FieldTypes = decltype(with_fields(std::declval<M&>(), [](auto&... f) {
 template <class M>
 concept Message = std::is_aggregate_v<M> && requires { std::string_view(M::name); };
 
+// M's fields as a method's parameters: static, as a native's are.
+template <class... F>
+std::span<const ParamInfo> field_params(TypeList<F...>*) noexcept {
+    using Table = ParamTable<F...>;
+    return std::span<const ParamInfo>(Table::kStorage.items, Table::kCount);
+}
+template <class M>
+std::span<const ParamInfo> message_fields() noexcept {
+    return field_params(static_cast<FieldTypes<M>*>(nullptr));
+}
+// Records that `type` sends the message `name` (of C++ type `message_type`, or "" for an
+// untyped one): Binder::sends.
+void add_sends(TypeRecord& type, Symbol name, std::string_view message_type,
+               std::span<const ParamInfo> fields);
+
 // The general path: the message sent as {object name fields...}.
 template <class M>
 Expected<Node> send_message(Context& ctx, const ObjectBase& object, const M& m) {
@@ -375,6 +390,17 @@ public:
         return ref;
     }
 
+    // Declares that T sends message type M from C++ (handle, handle_all), for check and the
+    // reference: registration only. M joins the message registry of each Context that knows T.
+    template <class M>
+        requires detail::Message<M>
+    void sends() {
+        detail::add_sends(r_, detail::message_name<M>(), detail::type_name_of<M>(),
+                          detail::message_fields<M>());
+    }
+    // Declares that T sends `name` from C++ without a message type (Context::call).
+    void sends(Symbol name) { detail::add_sends(r_, name, {}, {}); }
+
     // A data member, read and written through Convert<M>.
     template <class M, class C>
     void property(Symbol name, M C::*member, std::string_view doc = {}) {
@@ -449,6 +475,14 @@ Expected<T*> Context::get(const Node& object) const {
 template <class T>
 void Context::add_type() {
     add_type(T::record());
+}
+
+template <class M>
+void Context::add_message(std::string_view doc) {
+    static_assert(detail::Message<M>,
+                  "a message is an aggregate with `static constexpr auto name = \"...\"`");
+    add_message_record(detail::message_name<M>(), detail::type_name_of<M>(),
+                       detail::message_fields<M>(), kShipping ? std::string_view() : doc);
 }
 
 template <class... A>

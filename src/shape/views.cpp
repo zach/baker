@@ -268,6 +268,14 @@ List<baker::Symbol> view_shapes(const Set& set, std::span<const baker::Symbol> l
                                                 " is `any`, which no struct can hold: mark it "
                                                 "(@view no) to read it from the tree",
                                             f.file, f.line));
+            if (f.whole)
+                errors.push_back(make_error(ErrorCode::Refused,
+                                            "field " + quoted(f.name) + " of shape " +
+                                                quoted(s.name) +
+                                                " is (@whole), one value of any shape, which no "
+                                                "member holds yet: mark it (@view no) to read it "
+                                                "from the tree",
+                                            f.file, f.line));
             const Str mn = member_name(f);
             if (!identifier(mn) || keyword(mn))
                 errors.push_back(make_error(ErrorCode::Refused,

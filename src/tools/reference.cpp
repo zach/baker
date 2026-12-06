@@ -84,7 +84,7 @@ void json_defines(Str& out, const LoadSession* session) {
 }  // namespace
 
 void write_json(const CheckReport& report, TextSink text, const LoadSession* packs) {
-    Str out = "{\n  \"schema\": \"baker.check/1.5\",\n";
+    Str out = "{\n  \"schema\": \"baker.check/1.7\",\n";
     out += Str("  \"passed\": ") + (report.ok() ? "true" : "false") + ",\n";
     json_errors(out, "errors", report.errors);
     out += ",\n";
@@ -110,6 +110,60 @@ void write_json(const CheckReport& report, TextSink text, const LoadSession* pac
         out += '}';
     }
     out += demand.empty() ? "],\n" : "\n  ],\n";
+
+    // Sends (1.6): by name; each site by file, line, then sender.
+    Vec<const CheckReport::Send*> sends;
+    for (const CheckReport::Send& sd : report.sends) sends.push_back(&sd);
+    std::sort(sends.begin(), sends.end(),
+              [](const auto* a, const auto* b) { return a->name.str() < b->name.str(); });
+    out += "  \"sends\": [";
+    for (size_t i = 0; i < sends.size(); ++i) {
+        Vec<CheckReport::SendSite> sites(sends[i]->sites.begin(), sends[i]->sites.end());
+        std::sort(sites.begin(), sites.end(), [](const auto& a, const auto& b) {
+            if (const int c = a.file.str().compare(b.file.str()); c != 0) return c < 0;
+            if (a.line != b.line) return a.line < b.line;
+            return a.by.str() < b.by.str();
+        });
+        out += i ? ",\n    {\"name\": " : "\n    {\"name\": ";
+        json_string(out, sends[i]->name.str());
+        out += ", \"sites\": [";
+        for (size_t k = 0; k < sites.size(); ++k) {
+            out += k ? ", {\"file\": " : "{\"file\": ";
+            json_string(out, sites[k].file.str());
+            out += ", \"line\": " + detail::decimal(sites[k].line) + ", \"by\": ";
+            json_string(out, sites[k].by.str());
+            out += '}';
+        }
+        out += "]}";
+    }
+    out += sends.empty() ? "],\n" : "\n  ],\n";
+
+    // Costs (1.7): under CheckOptions::costs, each script function's bound, in the order
+    // the trees define them.
+    out += "  \"costs\": [";
+    for (size_t i = 0; i < report.costs.size(); ++i) {
+        const CheckReport::Cost& c = report.costs[i];
+        out += i ? ",\n    {\"name\": " : "\n    {\"name\": ";
+        json_string(out, c.name.str());
+        out += ", \"file\": ";
+        json_string(out, c.file.str());
+        out += ", \"line\": " + detail::decimal(c.line);
+        out += Str(", \"bounded\": ") + (c.bound.bounded ? "true" : "false") + ", \"steps\": ";
+        out += c.bound.bounded ? detail::decimal(static_cast<int64_t>(c.bound.steps)) : Str("null");
+        out += ", \"why\": ";
+        if (c.bound.bounded) {
+            out += "null}";
+            continue;
+        }
+        out += "{\"code\": ";
+        json_string(out, error_code_name(c.bound.why.code()));
+        out += ", \"file\": ";
+        json_string(out, c.bound.why.file().str());
+        out += ", \"line\": " + detail::decimal(c.bound.why.line()) + ", \"message\": ";
+        json_string(out, c.bound.why.message());
+        out += "}}";
+    }
+    out += report.costs.empty() ? "],\n" : "\n  ],\n";
 
     // Repeats: in find_repeats' order, which depends only on the data.
     out += "  \"repeats\": [";
@@ -227,6 +281,51 @@ Str status_text(Status status, Symbol replacement) {
     return {};
 }
 
+// What handles the message `name`: each type with a native method of that name, and each
+// class with a script handler of it, sorted by type, then "native" before "script". A typed
+// handler is declared by its binding; any other by the class's (@handles ...).
+struct Handler {
+    std::string_view type;
+    const char* from;
+    bool declared;
+};
+Vec<Handler> handlers_of(const Context::Impl& impl, Symbol name) {
+    Vec<Handler> out;
+    for (const detail::TypeRecord* t : impl.types)
+        if (const detail::MethodEntry* m = t->method(name))
+            out.push_back(
+                {t->name.view(), "native", !m->message.empty() || impl.lists(t->symbol, name)});
+    for (const auto& c : impl.classes)
+        if (c->handler(name)) out.push_back({c->name.str(), "script", impl.lists(c->name, name)});
+    std::sort(out.begin(), out.end(), [](const Handler& a, const Handler& b) {
+        if (a.type != b.type) return a.type < b.type;
+        return std::string_view(a.from) < std::string_view(b.from);
+    });
+    return out;
+}
+
+// The names class `cls` declares, sorted: its (@handles ...) and, for a bound type, its typed
+// handlers; empty, and `declares` false, for a class with no (@handles ...).
+Vec<Symbol> declared_names(const Context::Impl& impl, Symbol cls, bool& declares) {
+    Vec<Symbol> out;
+    const ScriptClass* sc = impl.script_class(cls);
+    declares = sc && sc->declares;
+    if (!declares) return out;
+    out.assign(sc->handles.begin(), sc->handles.end());
+    if (const detail::TypeRecord* t = impl.type_named(cls))
+        for (const detail::MethodEntry& m : t->methods)
+            if (!m.message.empty() && std::find(out.begin(), out.end(), m.name) == out.end())
+                out.push_back(m.name);
+    std::sort(out.begin(), out.end(), [](Symbol a, Symbol b) { return a.str() < b.str(); });
+    return out;
+}
+
+Str names_text(std::span<const Symbol> names) {
+    Str out;
+    for (size_t i = 0; i < names.size(); ++i) out += (i ? ", `" : "`") + Str(names[i].str()) + "`";
+    return out;
+}
+
 Str reference_text(const Context& ctx, const LoadSession* packs) {
     const Context::Impl& impl = ctx.impl();
     Vec<const Function*> fs;
@@ -283,6 +382,12 @@ Str reference_text(const Context& ctx, const LoadSession* packs) {
                     for (Symbol p : h.body.params) out += " $" + Str(p.str());
                     out += "}` (script)\n";
                 }
+            bool declares = false;
+            const Vec<Symbol> names = declared_names(impl, cls, declares);
+            if (declares)
+                out += "- handles: " +
+                       (names.empty() ? Str("nothing") : names_text({names.data(), names.size()})) +
+                       "\n";
         };
         for (const detail::TypeRecord* t : types) {
             out += "\n### `" + t->name + "`\n\n";
@@ -309,10 +414,38 @@ Str reference_text(const Context& ctx, const LoadSession* packs) {
                 out += "- property `" + Str(p.name.str()) + "`: " + Str(p.type) +
                        (p.doc.empty() ? "" : ": " + p.doc) + "\n";
             handlers(t->symbol, t->name);
+            if (!t->sends.empty()) {
+                Vec<Symbol> sent;
+                for (const detail::SentMessage& m : t->sends)
+                    if (std::find(sent.begin(), sent.end(), m.name) == sent.end())
+                        sent.push_back(m.name);
+                std::sort(sent.begin(), sent.end(),
+                          [](Symbol a, Symbol b) { return a.str() < b.str(); });
+                out += "- sends: " + names_text({sent.data(), sent.size()}) + "\n";
+            }
         }
         for (const ScriptClass* c : scripts) {
             out += "\n### `" + Str(c->name.str()) + "` (script class)\n\n";
             handlers(c->name, Str(c->name.str()));
+        }
+    }
+    if (const Vec<MessageInfo> ms = impl.message_list(); !ms.empty()) {
+        out += "\n## Messages\n\nWhat C++ sends, and what handles it.\n";
+        for (const MessageInfo& m : ms) {
+            out += "\n### `" + Str(m.name.str()) + "`\n\n";
+            if (m.type.empty()) {
+                out += "Sent without a message type.";
+            } else {
+                detail::Overload fields;
+                fields.params = m.fields;
+                Str sig = signature_text(fields);
+                out += "C++ type `" + Str(m.type) + "`, fields `" + sig + "`.";
+            }
+            if (!m.doc.empty()) out += " " + Str(m.doc);
+            out += "\n";
+            for (const Handler& h : handlers_of(impl, m.name))
+                out += "- handled by `" + Str(h.type) + "` (" + h.from +
+                       (h.declared ? "" : ", not declared") + ")\n";
         }
     }
     if (!impl.globals.empty()) {
@@ -329,7 +462,7 @@ Str reference_text(const Context& ctx, const LoadSession* packs) {
     return out;
 }
 
-// --- The reference as JSON (baker.reference/1.6, docs/reference-json.md) ---
+// --- The reference as JSON (baker.reference/1.8, docs/reference-json.md) ---
 
 const char* param_kind_name(detail::ParamKind k) {
     switch (k) {
@@ -352,33 +485,39 @@ const char* status_name(Status s) {
     return "normal";
 }
 
+void json_params(Str& out, std::span<const detail::ParamInfo> params) {
+    out += '[';
+    for (size_t j = 0; j < params.size(); ++j) {
+        const detail::ParamInfo& p = params[j];
+        out += j ? ", {\"type\": " : "{\"type\": ";
+        json_string(out, p.type());
+        out += ", \"kind\": ";
+        json_string(out, param_kind_name(p.kind));
+        out += Str(", \"raw\": ") + (p.raw ? "true" : "false") + ", \"values\": ";
+        if (p.values().empty()) {
+            out += "null, \"count\": null";
+        } else {
+            out += '[';
+            for (size_t k = 0; k < p.values().size(); ++k) {
+                if (k) out += ", ";
+                json_string(out, p.values()[k]);
+            }
+            out += "], \"count\": ";
+            json_string(out, detail::count_name(p.count()));
+        }
+        detail::json_list_element(out, p.element());
+        out += '}';
+    }
+    out += ']';
+}
+
 void json_overloads(Str& out, const Vec<detail::Overload>& overloads) {
     out += "\"overloads\": [";
     for (size_t i = 0; i < overloads.size(); ++i) {
         const detail::Overload& o = overloads[i];
-        out += i ? ", {\"params\": [" : "{\"params\": [";
-        for (size_t j = 0; j < o.params.size(); ++j) {
-            const detail::ParamInfo& p = o.params[j];
-            out += j ? ", {\"type\": " : "{\"type\": ";
-            json_string(out, p.type());
-            out += ", \"kind\": ";
-            json_string(out, param_kind_name(p.kind));
-            out += Str(", \"raw\": ") + (p.raw ? "true" : "false") + ", \"values\": ";
-            if (p.values().empty()) {
-                out += "null, \"count\": null";
-            } else {
-                out += '[';
-                for (size_t k = 0; k < p.values().size(); ++k) {
-                    if (k) out += ", ";
-                    json_string(out, p.values()[k]);
-                }
-                out += "], \"count\": ";
-                json_string(out, detail::count_name(p.count()));
-            }
-            detail::json_list_element(out, p.element());
-            out += '}';
-        }
-        out += "], \"result\": ";
+        out += i ? ", {\"params\": " : "{\"params\": ";
+        json_params(out, o.params);
+        out += ", \"result\": ";
         json_string(out, o.result);
         out += ", \"min_args\": " + detail::decimal(o.min_args) + ", \"max_args\": ";
         out += o.max_args == UINT32_MAX ? Str("null") : detail::decimal(o.max_args);
@@ -398,7 +537,7 @@ void json_status(Str& out, Status status, Symbol replacement, std::string_view d
 
 Str reference_json(const Context& ctx, const LoadSession* packs) {
     const Context::Impl& impl = ctx.impl();
-    Str out = "{\n  \"schema\": \"baker.reference/1.6\",\n  \"functions\": [";
+    Str out = "{\n  \"schema\": \"baker.reference/1.8\",\n  \"functions\": [";
     Vec<const Function*> fs;
     for (const auto& f : impl.functions)
         if (!f->overloads.empty()) fs.push_back(f.get());
@@ -425,6 +564,13 @@ Str reference_json(const Context& ctx, const LoadSession* packs) {
         out += "], \"file\": ";
         json_string(out, f.file.str());
         out += ", \"line\": " + detail::decimal(f.line) + ", ";
+        // A native's declared cost (1.8): its steps, null for cost_unbounded, absent for the
+        // default; and evaluates_once when declared.
+        if (f.cost_kind == CostKind::Declared)
+            out += "\"cost\": " + detail::decimal(static_cast<int64_t>(f.cost)) + ", ";
+        else if (f.cost_kind == CostKind::Unbounded)
+            out += "\"cost\": null, ";
+        if (f.evaluates_once) out += "\"evaluates_once\": true, ";
         json_overloads(out, f.overloads);
         out += '}';
     }
@@ -443,6 +589,16 @@ Str reference_json(const Context& ctx, const LoadSession* packs) {
                 json_string(out, c->handlers[i].name.str());
             }
         out += ']';
+    };
+    // `"handles": [...]`, or null for a class with no (@handles ...) (1.7).
+    auto handles = [&](Symbol cls) {
+        out += "\"handles\": ";
+        bool declares = false;
+        const Vec<Symbol> names = declared_names(impl, cls, declares);
+        if (declares)
+            json_names(out, std::span<const Symbol>(names.data(), names.size()));
+        else
+            out += "null";
     };
     out += "  \"types\": [";
     for (size_t i = 0; i < types.size(); ++i) {
@@ -482,6 +638,14 @@ Str reference_json(const Context& ctx, const LoadSession* packs) {
         }
         out += "], ";
         handlers(t.symbol);
+        out += ", ";
+        handles(t.symbol);
+        out += ", \"sends\": ";  // Binder::sends (1.7)
+        Vec<Symbol> sent;
+        for (const detail::SentMessage& m : t.sends)
+            if (std::find(sent.begin(), sent.end(), m.name) == sent.end()) sent.push_back(m.name);
+        std::sort(sent.begin(), sent.end(), [](Symbol a, Symbol b) { return a.str() < b.str(); });
+        json_names(out, std::span<const Symbol>(sent.data(), sent.size()));
         out += '}';
     }
     out += types.empty() ? "],\n" : "\n  ],\n";
@@ -497,6 +661,8 @@ Str reference_json(const Context& ctx, const LoadSession* packs) {
         json_string(out, scripts[i]->name.str());
         out += ", ";
         handlers(scripts[i]->name);
+        out += ", ";
+        handles(scripts[i]->name);
         out += '}';
     }
     out += scripts.empty() ? "],\n" : "\n  ],\n";
@@ -534,6 +700,32 @@ Str reference_json(const Context& ctx, const LoadSession* packs) {
         out += '}';
     }
     out += named.empty() ? "],\n" : "\n  ],\n";
+
+    // The message registry, with what handles each message (1.7).
+    const Vec<MessageInfo> ms = impl.message_list();
+    out += "  \"messages\": [";
+    for (size_t i = 0; i < ms.size(); ++i) {
+        const MessageInfo& m = ms[i];
+        out += i ? ",\n    {\"name\": " : "\n    {\"name\": ";
+        json_string(out, m.name.str());
+        out += ", \"type\": ";
+        json_string(out, m.type);
+        out += ", \"fields\": ";
+        json_params(out, m.fields);
+        out += ", \"doc\": ";
+        json_string(out, m.doc);
+        out += ", \"handled_by\": [";
+        const Vec<Handler> hs = handlers_of(impl, m.name);
+        for (size_t k = 0; k < hs.size(); ++k) {
+            out += k ? ", {\"type\": " : "{\"type\": ";
+            json_string(out, hs[k].type);
+            out += ", \"from\": ";
+            json_string(out, hs[k].from);
+            out += Str(", \"declared\": ") + (hs[k].declared ? "true" : "false") + "}";
+        }
+        out += "]}";
+    }
+    out += ms.empty() ? "],\n" : "\n  ],\n";
 
     // Packs and origins, as check's JSON writes them (docs/check-json.md).
     Vec<const Pack*> ps;
@@ -603,6 +795,117 @@ List<Definition> script_functions(std::span<const Node> autorun) {
     for (const Node& command : autorun)
         if (const Array* a = command.array()) find_funcs(*a, out);
     return List<Definition>(std::span<const Definition>(out.data(), out.size()));
+}
+
+namespace {
+
+// One sender of a message, for message_report.
+struct Sender {
+    const char* from;  // "registry", "type", "host" or "script"
+    std::string_view by;
+    Symbol file;
+    int32_t line = 0;
+};
+
+Vec<Sender> senders_of(const Context::Impl& impl, Symbol name, const CheckReport& report) {
+    Vec<Sender> out;
+    for (const MessageInfo& m : impl.message_list())
+        if (m.name == name && !m.type.empty()) out.push_back({"registry", m.type, {}, 0});
+    Vec<const detail::TypeRecord*> types = impl.types;
+    std::sort(types.begin(), types.end(),
+              [](const auto* a, const auto* b) { return a->name < b->name; });
+    for (const detail::TypeRecord* t : types)
+        if (std::any_of(t->sends.begin(), t->sends.end(),
+                        [&](const detail::SentMessage& m) { return m.name == name; }))
+            out.push_back({"type", t->name.view(), {}, 0});
+    if (std::find(impl.host_sends.begin(), impl.host_sends.end(), name) != impl.host_sends.end())
+        out.push_back({"host", {}, {}, 0});
+    Vec<CheckReport::SendSite> sites;
+    for (const CheckReport::Send& sd : report.sends)
+        if (sd.name == name) sites.insert(sites.end(), sd.sites.begin(), sd.sites.end());
+    std::sort(sites.begin(), sites.end(), [](const auto& a, const auto& b) {
+        if (const int c = a.file.str().compare(b.file.str()); c != 0) return c < 0;
+        if (a.line != b.line) return a.line < b.line;
+        return a.by.str() < b.by.str();
+    });
+    for (const CheckReport::SendSite& site : sites)
+        out.push_back({"script", site.by.str(), site.file, site.line});
+    return out;
+}
+
+}  // namespace
+
+void message_report(const Context& ctx, Symbol name, const CheckReport& report, TextSink text) {
+    const Context::Impl& impl = ctx.impl();
+    Str out = quoted(name) + "\n";
+    for (const MessageInfo& m : impl.message_list()) {
+        if (m.name != name || m.type.empty()) continue;
+        detail::Overload fields;
+        fields.params = m.fields;
+        out += "  C++ type " + Str(m.type) + " " + signature_text(fields);
+        if (!m.doc.empty()) out += ": " + Str(m.doc);
+        out += "\n";
+    }
+    const Vec<Handler> hs = handlers_of(impl, name);
+    out += hs.empty() ? "handled by nothing\n" : "handled by\n";
+    for (const Handler& h : hs)
+        out += "  " + Str(h.type) + ": " + h.from + (h.declared ? "" : ", not declared") + "\n";
+    const Vec<Sender> ss = senders_of(impl, name, report);
+    out += ss.empty() ? "sent by nothing\n" : "sent by\n";
+    for (const Sender& sd : ss) {
+        const std::string_view from = sd.from;
+        if (from == "registry")
+            out += "  C++: the message type " + Str(sd.by) + "\n";
+        else if (from == "type")
+            out += "  C++: type " + Str(sd.by) + "\n";
+        else if (from == "host")
+            out += "  C++: the host\n";
+        else
+            out += "  script: " + Str(sd.file.str()) + ":" + detail::decimal(sd.line) +
+                   (sd.by.empty() ? Str() : " (" + Str(sd.by) + ")") + "\n";
+    }
+    text(out);
+}
+
+void write_message_json(const Context& ctx, Symbol name, const CheckReport& report, TextSink text) {
+    const Context::Impl& impl = ctx.impl();
+    Str out = R"({"schema": "baker.message/1", "name": )";
+    json_string(out, name.str());
+    out += ", \"types\": [";
+    bool first = true;
+    for (const MessageInfo& m : impl.message_list()) {
+        if (m.name != name || m.type.empty()) continue;
+        out += first ? "{\"type\": " : ", {\"type\": ";
+        first = false;
+        json_string(out, m.type);
+        out += ", \"fields\": ";
+        json_params(out, m.fields);
+        out += ", \"doc\": ";
+        json_string(out, m.doc);
+        out += '}';
+    }
+    out += "], \"handled_by\": [";
+    const Vec<Handler> hs = handlers_of(impl, name);
+    for (size_t k = 0; k < hs.size(); ++k) {
+        out += k ? ", {\"type\": " : "{\"type\": ";
+        json_string(out, hs[k].type);
+        out += ", \"from\": ";
+        json_string(out, hs[k].from);
+        out += Str(", \"declared\": ") + (hs[k].declared ? "true" : "false") + "}";
+    }
+    out += "], \"sent_by\": [";
+    const Vec<Sender> ss = senders_of(impl, name, report);
+    for (size_t k = 0; k < ss.size(); ++k) {
+        out += k ? ", {\"from\": " : "{\"from\": ";
+        json_string(out, ss[k].from);
+        out += ", \"by\": ";
+        json_string(out, ss[k].by);
+        out += ", \"file\": ";
+        json_string(out, ss[k].file.str());
+        out += ", \"line\": " + detail::decimal(ss[k].line) + "}";
+    }
+    out += "]}\n";
+    text(out);
 }
 
 void write_reference_json(const Context& ctx, TextSink out, const LoadSession* packs) {

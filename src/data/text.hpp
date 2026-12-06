@@ -112,8 +112,9 @@ enum class InfixShape : uint8_t { None, Quoted, Chain };
 void append_path_name(Str& out, std::string_view name);
 
 // Shortest text that reads back as exactly `v` (by classify_number), such as "12.75",
-// "5", "1e+20" or "-0". NaN and infinities print as nan/inf/-inf. The caller adds ".0"
-// where needed to keep integral values floats.
+// "5", "1e+20" or "-0". Every NaN prints as nan, whatever its sign and payload, and the
+// infinities as inf and -inf. The caller adds ".0" where needed to keep integral values
+// floats.
 [[nodiscard]] Str format_double(double v);
 // The portable implementation used where std::to_chars for doubles is unavailable (older
 // Apple deployment targets); exposed for tests.

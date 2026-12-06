@@ -103,8 +103,9 @@ TEST_CASE("the console answers a person and a tool, each reply ending with an em
         c.send_text("{double 21}\n");
         CHECK(c.reply(console) == "=> 42");
         c.send_text("(7 {double 4})\r\n");  // a tool's request; \r\n is a line end too
-        CHECK(c.reply(console) == R"({"schema":"baker.reply/1.2","id":7,"ok":true,)"
-                                  R"("text":"8","value":8})");
+        CHECK(c.reply(console) == R"({"schema":"baker.reply/1.3","id":7,"ok":true,)"
+                                  R"("text":"8","value":8,"steps":)" +
+                                      std::string(kStepBudget ? "1" : "null") + "}");
         c.send_text("{double}\n");  // a mistake, for a person: the error and its stack
         const std::string error = c.reply(console);
         CHECK(error.find("'double' takes 1 argument, given 0") != std::string::npos);
@@ -155,7 +156,7 @@ TEST_CASE("a large reply reaches the client whole") {
         c.send_text("(1 {big 2000000})\n");
         const std::string reply = c.reply(console);
         CHECK(reply.size() > 4'000'000);
-        CHECK(reply.rfind(R"({"schema":"baker.reply/1.2","id":1,"ok":true,)", 0) == 0);
+        CHECK(reply.rfind(R"({"schema":"baker.reply/1.3","id":1,"ok":true,)", 0) == 0);
     }
 }
 
@@ -242,9 +243,9 @@ TEST_CASE("a backlog is answered over several polls, each within the budget, in 
         for (int64_t i = 0; i < 1000; ++i) {
             CHECK(calls[static_cast<size_t>(i)] == i);
             CHECK(replies[static_cast<size_t>(i)] ==
-                  R"({"schema":"baker.reply/1.2","id":)" + std::to_string(i) +
+                  R"({"schema":"baker.reply/1.3","id":)" + std::to_string(i) +
                       R"(,"ok":true,"text":")" + std::to_string(i) + R"(","value":)" +
-                      std::to_string(i) + "}");
+                      std::to_string(i) + R"(,"steps":)" + (kStepBudget ? "1" : "null") + "}");
         }
         // 10 ms of work in polls of 0.5 ms: twenty at least. Each poll stops once its budget
         // is spent, so it overruns by one request; the slack is for a loaded CI machine.
@@ -358,7 +359,7 @@ TEST_CASE("a client that does not read waits once its unsent replies pass the ca
         }
         REQUIRE(replies.size() == 100);
         for (size_t i = 0; i < replies.size(); ++i)
-            CHECK(replies[i].rfind(R"({"schema":"baker.reply/1.2","id":)" + std::to_string(i) + ",",
+            CHECK(replies[i].rfind(R"({"schema":"baker.reply/1.3","id":)" + std::to_string(i) + ",",
                                    0) == 0);
         CHECK(calls == 100);
     }

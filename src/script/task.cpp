@@ -265,12 +265,21 @@ Expected<TaskHandle> Scheduler::spawn(Task task, Symbol name) {
     slot.h.promise().slot = i;
     s.pending.push_back(i);
     if (++s.stats.live > s.stats.peak) s.stats.peak = s.stats.live;
-    return TaskHandle::make(i, slot.salt);
+    const TaskHandle h = TaskHandle::make(i, slot.salt);
+    // In an atomic evaluation, cancelled if it fails.
+    if (Context::Impl& c = s.ctx.impl(); c.journaling) [[unlikely]]
+        c.note_spawn(*this, h);
+    return h;
 }
 
 void Scheduler::cancel(TaskHandle task) noexcept {
     TaskSlot* s = impl_->slot(task);
     if (!s || s->cancelled) return;
+    // In an atomic evaluation, when it succeeds; never, if it fails.
+    if (Context::Impl& c = impl_->ctx.impl(); c.journaling) [[unlikely]] {
+        c.note_cancel(*this, task);
+        return;
+    }
     s->cancelled = true;
     impl_->cancels.push_back(task.index());
     if (!impl_->ticking) impl_->sync();

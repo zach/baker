@@ -1,4 +1,4 @@
-// The machine-readable reference, baker.reference/1.6.
+// The machine-readable reference, baker.reference/1.8.
 #include <doctest.h>
 #include <baker/config.hpp>
 #include <baker/object.hpp>
@@ -49,7 +49,7 @@ TEST_CASE("the reference as JSON lists functions, types, classes, globals, and p
                  "{class Ghost (haunt () 1)}",
                  "lib.dta"));
     const std::string json = reference_json(ctx);
-    CHECK(json.rfind("{\n  \"schema\": \"baker.reference/1.6\",\n  \"functions\": [", 0) == 0);
+    CHECK(json.rfind("{\n  \"schema\": \"baker.reference/1.8\",\n  \"functions\": [", 0) == 0);
     CHECK(json == reference_json(ctx));  // the same bytes, run to run
     CHECK(json.back() == '\n');
 
@@ -73,19 +73,21 @@ TEST_CASE("the reference as JSON lists functions, types, classes, globals, and p
         CHECK(has(json, R"j({"name": "Lamp", "bases": [], "methods": [{"name": "dim", )j"
                         R"j("status": "normal", "replacement": "", "doc": "Dims by `by`.",)j"));
         CHECK(has(json, R"j("properties": [{"name": "level", "type": "float32", )j"
-                        R"j("doc": "Brightness, 0 to 1."}], "handlers": ["flicker"]})j"));
+                        R"j("doc": "Brightness, 0 to 1."}], "handlers": ["flicker"], )j"
+                        R"j("handles": null, "sends": []})j"));
     }
     // A class only script defines.
     CHECK(has(json, R"j("script_classes": [)j"
                     "\n"
-                    R"j(    {"name": "Ghost", "handlers": ["haunt"]})j"));
+                    R"j(    {"name": "Ghost", "handlers": ["haunt"], "handles": null})j"));
     CHECK(has(json, std::string(R"j("globals": [)j") + "\n" +
                         (kShipping ? R"j(    {"name": "difficulty", "doc": ""})j"
                                    : R"j(    {"name": "difficulty", "doc": "1 to 5."})j")));
     CHECK(has(json,
               "  \"objects\": [\n"
               R"j(    {"name": "scheduler", "type": "Scheduler"})j"  // the Context's own
-              "\n  ],\n  \"packs\": [],\n  \"origins\": [],\n  \"defines\": []\n}\n"));
+              "\n  ],\n  \"messages\": [],\n  \"packs\": [],\n  \"origins\": [],\n  \"defines\": "
+              "[]\n}\n"));
 }
 
 TEST_CASE("the reference lists the objects added under a name, with their types") {

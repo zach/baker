@@ -118,7 +118,10 @@ enum class Reload : uint8_t { Migrated, Punt };
 struct ConfigOptions {
     bool edit_mode = !kShipping;  // keep source maps, for write-back
     bool live_layers = false;     // allow layer changes and live edits after freeze()
-    // The registry whose tweaks this config binds; null for none.
+    // The registry whose tweaks this config binds; null for none. A registry is one live
+    // Config's: while another holds it, this Config binds no tweaks, says so to its warning
+    // handler as soon as one is set, and tweaks_refused() is true. Several Configs alive at
+    // once each take their own registry, or none.
     TweakRegistry* tweaks = &TweakRegistry::global();
     // Outside edit mode, file layers load through binary caches kept here: a fresh
     // cache instead of the text, else the text and a new cache, written through the
@@ -755,6 +758,9 @@ public:
     [[nodiscard]] const LoadSession& read_session() const noexcept;
     // The registry whose tweaks this Config binds (ConfigOptions::tweaks); null for none.
     [[nodiscard]] const TweakRegistry* tweak_registry() const noexcept;
+    // True when ConfigOptions::tweaks was bound to another live Config, so this one binds no
+    // tweaks and tweak_registry() is null.
+    [[nodiscard]] bool tweaks_refused() const noexcept;
     // Replaces file writing for write-back (default: the local filesystem).
     void set_writer(Writer writer);
 
@@ -852,6 +858,7 @@ private:
     [[nodiscard]] bool edits_beneath(const Path& path) const noexcept;
     [[nodiscard]] Ref<Array> with_edits() const;  // a merge with the live edits, kept
     // `info` null: past the end.
+    [[nodiscard]] static Error registry_refusal();
     [[nodiscard]] static Error scratch_error(const Path& path, const detail::ConvertInfo* info);
     template <class T>
     [[nodiscard]] static Expected<T> from_scratch(const Path& path, ScratchHit hit,

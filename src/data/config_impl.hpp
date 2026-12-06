@@ -13,6 +13,7 @@
 #include "table_build.hpp"
 #include "text.hpp"
 #include "tweak_index.hpp"
+#include "whole.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -56,7 +57,7 @@ struct LayerState {
     // A record the Config makes: its own containers from its allocator. A copy keeps
     // its source's.
     explicit LayerState(const Allocator& a)
-        : name(a), path(a), file(a), deps(a), tested(a), dir(a), group(a) {}
+        : name(a), path(a), file(a), deps(a), tested(a), dir(a), group(a), shapes(a) {}
 
     Str name;
     Str path;      // as given; empty for an overlay; the name, for text
@@ -87,6 +88,9 @@ struct LayerState {
     // host asked for; options.enabled is that and the condition holding. Null: no condition.
     Ref<Array> when;
     bool wanted = true;
+    // A layer pushed from a stack image: the #shape forms its section recorded, which its
+    // session adds to the one below whenever it is rebuilt. Empty for any other.
+    Vec<ShapeDecl> shapes;
 };
 
 // One path in scratch. The array is owned by scratch alone, so set() may change it in
@@ -153,6 +157,9 @@ Path parent_of(const Path& path);
 // The nodes a path's value consists of: the values of the array it names, or the one node
 // an index selects. False if the path does not resolve.
 bool value_nodes(const Array& root, const Path& path, Vec<Node>& out);
+// A whole field's value: the children of the array at `path`, tagged or not, its
+// metadata apart.
+void whole_nodes(const Array& field, Vec<Node>& out);
 // The list a layer row's verb changes at `path` in `root`: every child of the array there up
 // to its metadata, records too, which an #append adds after and a #drop removes from. False
 // if the path does not name an array.
@@ -174,6 +181,7 @@ struct Leaf {
     // leaves_of: the children after the holder in its array with its tag, which merge into the
     // holder's record, and that array.
     uint32_t folded = 0;
+    bool whole = false;  // a whole field: `values` are its children, tagged or not
     const Array* parent = nullptr;
 };
 
@@ -221,15 +229,18 @@ bool stale(const Array& row, const Vec<Node>* below);
 // lacks (a keyed tuple among them). Each located at the row.
 void row_warnings(const Array& row, std::string_view path, const Vec<Node>* below,
                   const Array& stack, Vec<Error>& out);
-// Each tag's first child only, as lookup sees it, depth first.
-Vec<Leaf> leaves_of(const Array& root);
+// Each tag's first child only, as lookup sees it, depth first. A field `rules` name whole
+// is one leaf, whose values are its children, one node each (its metadata apart, which are
+// leaves of their own), and the walk does not enter it.
+Vec<Leaf> leaves_of(const Array& root, const detail::WholeRules* rules = nullptr);
 // Where `layer`, merged over `below`, folds children into one record. At each key the
 // layer shares with the stack: a tag the array below holds more than once, a list of records
 // of which the layer reaches only the first; or a tag the layer writes more than once with
 // values, which overwrite one another in one record. A warning for each, at the layer's first
 // child with the tag. Quiet for a key new to the stack (added whole), a table split across
 // rows (keys without values merge key by key, as written), a composing row and metadata.
-void fold_warnings(const Array& below, const Array& layer, Vec<Error>& out);
+void fold_warnings(const Array& below, const Array& layer, const detail::WholeRules* rules,
+                   Vec<Error>& out);
 
 // A declaration a layer's read made: #shape (NAME ...), #pack (NAME ...) or
 // #origin ("source" ...), which the layer's tree does not hold, as the layer tools list it.
@@ -315,6 +326,7 @@ struct Config::Impl {
 
     const Allocator alloc;  // first: the containers below take it
     ConfigOptions options;
+    bool registry_refused = false;   // options.tweaks was another live Config's
     WriteOptions layout{};           // of the text it writes
     Str cache_dir{alloc};            // options.cache_dir views this
     Str stack_image{alloc};          // options.stack_image views this
@@ -323,6 +335,15 @@ struct Config::Impl {
     mutable Vec<Str> listed{alloc};  // the same for a directory's listing
     // Every merge's temporaries, reused: a merge allocates only the arrays it keeps.
     mutable detail::MergeScratch merge_scratch{alloc};
+    // Merge rules gathered from the forms of the enabled layers in a session, while a layer
+    // below is disabled: by the session and the disabled layers' files, a few kept.
+    struct GatheredRules {
+        explicit GatheredRules(const Allocator& a) : off(a) {}
+        Rc<LoadSession> session;
+        Vec<Symbol> off;
+        Rc<detail::WholeRules> rules;
+    };
+    mutable Vec<GatheredRules> gathered{alloc};
     // The tweaks by path, for a change to rebind only those under what changed;
     // retune() marks what it binds.
     mutable detail::TweakIndex tweak_index{alloc};
@@ -647,6 +668,8 @@ struct Config::Impl {
 
     // The current value at `path`: scratch first, then the merged tree.
     bool current(const Config& c, const Path& path, Vec<Node>& out) const;
+    // The same for a whole field: every child of the merged array, metadata apart.
+    bool current_whole(const Config& c, const Path& path, Vec<Node>& out) const;
 
     // Updates the tweaks bound to `e`'s path (or to one of its elements) from scratch,
     // without a merge, and fires only their on_change. Allocates nothing for up to 16
@@ -660,6 +683,46 @@ struct Config::Impl {
     // --- Merging ---
 
     [[nodiscard]] Ref<Array> merged() const;
+    // The merge rules in force for the merge of layer `i`: those the enabled layers
+    // under `i` declare, as the session below `i` holds them when every one is
+    // enabled; `layers.size()`: scratch's. Null when no field is (@whole), which costs a test
+    // of the session below. The pointer lasts until the next call.
+    [[nodiscard]] const detail::WholeRules* rules_below(size_t i) const {
+        return shared_rules_below(i).get();
+    }
+    [[nodiscard]] const Rc<detail::WholeRules>& shared_rules_below(size_t i) const {
+        static const Rc<detail::WholeRules> none;
+        const size_t n = std::min(i, layers.size());
+        size_t k = n;
+        while (k > 0 && !layers[k - 1].after) --k;
+        if (k == 0) return detail::SessionAccess::whole_rules_ref(base);
+        const Rc<LoadSession>& s = layers[k - 1].after;
+        if (!detail::SessionAccess::whole_marked(*s)) return none;
+        return gather_rules(n, s);
+    }
+    // The rules of `s`'s forms but those of the disabled layers under `n`.
+    [[nodiscard]] const Rc<detail::WholeRules>& gather_rules(size_t n,
+                                                             const Rc<LoadSession>& s) const;
+    // The stack as the enabled layers below `i` merge (`layers.size()`: all of them), each
+    // under the rules in force below it, as merged() builds the root: what write-back, a
+    // layer's check and the tools merge against.
+    [[nodiscard]] Ref<Array> merged_below(size_t i, size_t skip = SIZE_MAX) const {
+        Ref<Array> r = Array::make(0);
+        for (size_t k = 0; k < std::min(i, layers.size()); ++k)
+            if (layers[k].options.enabled && k != skip)
+                r = detail::merge_layer(*r, *layers[k].root, rules_below(k), merge_scratch);
+        return r;
+    }
+    // A layer pushed as a tree, from a stack image, keeps the #shape forms its section
+    // recorded (LayerState::shapes): its session is the one below with those forms added,
+    // so that its rules govern the layers above it; any other tree's is `below`.
+    [[nodiscard]] Rc<LoadSession> overlay_session(const Rc<LoadSession>& below,
+                                                  const LayerState& l) const {
+        if (l.shapes.empty()) return below;
+        auto s = Rc<LoadSession>::make(alloc, *below);
+        for (const ShapeDecl& d : l.shapes) detail::SessionAccess::add_shape(*s, d);
+        return s;
+    }
 
     // read_session(): the session after the last file layer, which carries every layer's
     // packs and origins (each layer reads over a copy of the one below).
@@ -763,13 +826,19 @@ struct Config::Impl {
     // --- Write-back ---
 
     // `pin`: a (@was ...) array the row carries after its values, replacing one it has.
+    // `whole`: the path is a whole field, whose value is every child but its metadata, tagged
+    // or not.
     [[nodiscard]] Expected<Plan> plan(const LayerState& layer, const Path& path,
                                       const Vec<Node>& values, bool insert,
                                       const LoadSession::Reader& read_file,
-                                      const Node* pin = nullptr) const;
+                                      const Node* pin = nullptr, bool whole = false) const;
     Expected<WriteReport> write_into(Config& c, size_t li, const Path& path,
                                      const Vec<Node>& values, bool insert,
-                                     const Node* pin = nullptr);
+                                     const Node* pin = nullptr, bool whole = false);
+    // Whole fields, under the rules of every enabled layer: whether `path` names one,
+    // and the refusal of a path inside one, which is set or written whole.
+    [[nodiscard]] bool whole_at(const Path& path) const;
+    [[nodiscard]] std::optional<Error> inside_whole(const Path& path) const;
 };
 
 }  // namespace baker

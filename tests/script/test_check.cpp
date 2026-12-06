@@ -270,7 +270,8 @@ TEST_CASE("check reports a pack with one owner, and repetition across its trees"
 
 TEST_CASE("check's JSON is versioned, sorted, and the same bytes on every run") {
     // Every section has something: an error, a one-way warning, demand from two files, a
-    // repeat whose form needs escaping, a one-owner finding, and packs with metadata.
+    // message sent to an object a variable holds, a repeat whose form needs escaping, a
+    // one-owner finding, and packs with metadata.
     std::map<std::string, std::string> files{
         {"task.dta",
          "#pack (boss_task (level task) (owners \"td-encounter\") (for designers) (stage custom))\n"
@@ -281,7 +282,8 @@ TEST_CASE("check's JSON is versioned, sorted, and the same bytes on every run") 
          "#require task.dta\n"
          "{boss.restart}\n{spawn grunt}\n{+ 1}\n"
          "(phase (say \"Get \\qready\\q\") (hp 30) (wait 2))\n"},
-        {"level.dta", "{spawn grunt}\n(phase (say \"Get \\qready\\q\") (hp 30) (wait 2))\n"},
+        {"level.dta",
+         "{spawn grunt}\n(phase (say \"Get \\qready\\q\") (hp 30) (wait 2))\n{$boss taunt 3}\n"},
     };
     auto run = [&] {
         LoadSession session;
@@ -318,8 +320,10 @@ TEST_CASE("check's JSON is versioned, sorted, and the same bytes on every run") 
 
     // Without the session, the packs list is empty; an empty report is still a whole one.
     CHECK(to_json(CheckReport{}) ==
-          "{\n  \"schema\": \"baker.check/1.5\",\n  \"passed\": true,\n  \"errors\": [],\n"
-          "  \"warnings\": [],\n  \"demand\": [],\n  \"repeats\": [],\n  \"findings\": [],\n"
+          "{\n  \"schema\": \"baker.check/1.7\",\n  \"passed\": true,\n  \"errors\": [],\n"
+          "  \"warnings\": [],\n  \"demand\": [],\n  \"sends\": [],\n  \"costs\": [],\n  "
+          "\"repeats\": [],\n"
+          "  \"findings\": [],\n"
           "  \"load\": [],\n  \"shape_errors\": [],\n  \"shape_warnings\": [],\n"
           "  \"tweak_errors\": [],\n  \"tweak_warnings\": [],\n"
           "  \"packs\": [],\n  \"defines\": []\n}\n");

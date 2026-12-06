@@ -7,25 +7,20 @@
 #include "data/text.hpp"
 #include "host/sockets.hpp"
 
-#include <atomic>
 #include <utility>
 
 namespace baker::host {
 namespace {
 
-// Winsock is started once for every console alive, and stopped after the last.
-std::atomic<int> g_users{0};
-
+// Winsock, started by each console that listens and stopped when it closes. WSAStartup
+// counts its callers, so consoles on several threads each start and stop their own: a
+// shared count of our own would let a second console listen before the first had started it.
 bool start_sockets() {
-    if (g_users.fetch_add(1) == 0 && !net::start()) {
-        g_users.fetch_sub(1);
-        return false;
-    }
-    return true;
+    return net::start();
 }
 
 void stop_sockets() {
-    if (g_users.fetch_sub(1) == 1) net::stop();
+    net::stop();
 }
 
 #ifdef MSG_NOSIGNAL

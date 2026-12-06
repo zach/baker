@@ -33,7 +33,7 @@ struct Names {
         note{"@note"}, optional{"@optional"}, list{"list"}, any_tag{"*"}, keyed{"@keyed"},
         one_of{"@one_of"}, key_of{"key_of"}, rule{"@rule"}, warn{"@warn"}, view{"@view"},
         cxx{"@cxx"}, cxx_name{"@cxx_name"}, renamed_from{"@renamed_from"}, no{"no"}, asset{"asset"},
-        by_id{"by_id"};
+        by_id{"by_id"}, whole{"@whole"};
 };
 const Names& names() {
     static const Names n;
@@ -310,6 +310,10 @@ bool read_field(const Array& a, Field& f, Vec<Error>& errors) {
             f.note = v.size() == 1 ? v[0].try_str().value_or("") : "";
         } else if (*tag == n.optional) {
             f.optional = true;
+        } else if (*tag == n.whole) {
+            if (!v.empty())
+                return bad("field " + quoted(f.name) + " is (@whole), which takes nothing");
+            f.whole = true;
         } else if (*tag == n.view) {
             const auto flag = view_flag(v);
             if (!flag) return bad("field " + quoted(f.name) + " is (@view) or (@view no)");
@@ -369,14 +373,15 @@ bool read_field(const Array& a, Field& f, Vec<Error>& errors) {
 
 namespace {
 // Whether `next`, a field declared again, loosens `held`: another type, a range or a list's
-// count widened or dropped, a required field made optional, or a symbol added to its
-// (@one_of ...).
+// count widened or dropped, a required field made optional, a symbol added to its
+// (@one_of ...), or (@whole) added: how the layers above merge it is the harder pack's.
 bool loosens(const Field& held, const Field& next) noexcept {
     if (next.type != held.type || next.element != held.element || next.shape != held.shape ||
         next.asset != held.asset ||
         !std::equal(next.table.begin(), next.table.end(), held.table.begin(), held.table.end()))
         return true;
     if (next.optional && !held.optional) return true;
+    if (next.whole != held.whole) return true;
     // A view's layout is the harder pack's: a softer one may not leave a field out, change
     // its C++ type, or rename its member.
     if (next.view != held.view || next.cxx != held.cxx || next.cxx_name != held.cxx_name)
@@ -767,6 +772,7 @@ struct Checker {
                 note(k);
                 const Field& field = s.fields[k];
                 if (!plain(*f, field)) value(*f, field);
+                if (field.whole) sealed.push_back(f);
             } else if (const Field* renamed = s.renamed(*tag)) {
                 // The field under a name the shape renamed: checked as the field, and
                 // listed for `format` to rewrite. With the new name in the record too, the
@@ -786,6 +792,7 @@ struct Checker {
                         *f);
                 note(static_cast<size_t>(renamed - s.fields.items().data()));
                 value(*f, *renamed);
+                if (renamed->whole) sealed.push_back(f);
             } else {
                 not_a_field(s, *tag, *f);
             }
@@ -1107,6 +1114,13 @@ struct Checker {
     Vec<uint64_t> required_bits;
     // holding(): each wide array's children found by tag, as keys look outward for tables.
     HashMap<const Array*, Vec<std::pair<baker::Symbol, const Array*>>> holders;
+    // The arrays of whole fields among `nested`'s instances' fields, which the walk does not
+    // enter: a whole field is checked by its type, and what it holds is its value, not
+    // records. A stack, as `nested` is.
+    Vec<const Array*> sealed;
+    [[nodiscard]] bool is_sealed(const Array* c) const noexcept {
+        return !sealed.empty() && std::find(sealed.begin(), sealed.end(), c) != sealed.end();
+    }
 
     // `tag` in an instance of `s` that does not declare it.
     void not_a_field(const Shape& s, baker::Symbol tag, const Array& f) {
@@ -1223,19 +1237,23 @@ struct Checker {
         for (const Node& n : a) {
             const Array* c = n.array();
             if (!c) continue;
-            const auto tag = !c->tag().empty() ? std::optional(c->tag()) : std::nullopt;
-            if (tag) enter_tag(*tag);
+            const baker::Symbol tag = c->tag();  // empty: untagged
+            if (!tag.empty()) enter_tag(tag);
             if constexpr (Keys) arrays.push_back(c);
             const size_t mark = nested.size();
-            if (tag && std::find(nested.begin(), nested.end(), c) == nested.end()) {
-                const Shape* by_tag = shape_named(*tag);
+            const size_t shut = sealed.size();
+            const bool whole = is_sealed(c);
+            if (!tag.empty() && !whole &&
+                std::find(nested.begin(), nested.end(), c) == nested.end()) {
+                const Shape* by_tag = shape_named(tag);
                 if (by_tag && !by_tag->keyed && governs(*by_tag)) instance(*c, *by_tag, 1);
                 for (size_t i = from; i < to; ++i) instance(*c, *governing[i], 1);
             }
-            if (c->height() > 1) walk<Keys>(*c);
+            if (c->height() > 1 && !whole) walk<Keys>(*c);
             nested.resize(mark);  // what this array's instance checked lies below it
+            sealed.resize(shut);
             if constexpr (Keys) arrays.pop_back();
-            if (tag) --depth;
+            if (!tag.empty()) --depth;
         }
         governing_n = from;
     }
@@ -1245,7 +1263,9 @@ struct Checker {
     // An array a scoped walk meets, as walk() meets one: checked by the shapes that govern
     // it, unless an instance above checked it as a field's value, or this check already has.
     void here(const Array& c, baker::Symbol tag) {
-        if (tag.empty() || std::find(nested.begin(), nested.end(), &c) != nested.end()) return;
+        if (tag.empty() || std::find(nested.begin(), nested.end(), &c) != nested.end() ||
+            is_sealed(&c))
+            return;
         if (!scope->visited.try_emplace(&c, true).second) return;
         const Shape* by_tag = shape_named(tag);
         if (by_tag && !by_tag->keyed && governs(*by_tag)) instance(c, *by_tag, 1);
@@ -1262,13 +1282,17 @@ struct Checker {
         if (!tag.empty()) enter_tag(tag);
         if constexpr (Keys) arrays.push_back(&m);
         const size_t mark = nested.size();
+        const size_t shut = sealed.size();
+        const bool whole = is_sealed(&m);
         here(m, tag);
-        if (named) {
+        if (whole) {
+        } else if (named) {
             if (named->height() > 1 && m.height() > 1) walk_named<Keys>(m, *named);
         } else if (m.height() > 1 && scope->covered.try_emplace(&m, true).second) {
             walk<Keys>(m);
         }
         nested.resize(mark);
+        sealed.resize(shut);
         if constexpr (Keys) arrays.pop_back();
         if (!tag.empty()) --depth;
     }
@@ -1367,9 +1391,11 @@ struct Checker {
         if (!tag.empty()) enter_tag(tag);
         arrays.push_back(&c);
         const size_t mark = nested.size();
+        const size_t shut = sealed.size();
         here(c, tag);
         along(path + 1, n - 1);
         nested.resize(mark);
+        sealed.resize(shut);
         arrays.pop_back();
         if (!tag.empty()) --depth;
     }
@@ -1395,12 +1421,24 @@ struct RuleWalker {
             if (s.at[i] != names().any_tag && s.at[i] != chain[i]) return false;
         return true;
     }
+    // The whole fields of the records the walk passes, which it does not enter: those
+    // of `whole_keyed` and `whole_by_tag`, the shapes that mark one, rules or not.
+    Vec<const Shape*> whole_keyed, whole_by_tag;
+    Vec<const Array*> sealed;
+    void seal(const Array& record, const Shape& s) {
+        for (const Field& f : s.fields)
+            if (f.whole)
+                if (const Array* w = record.try_find(f.name)) sealed.push_back(w);
+    }
     void walk(const Array& a) {
         for (const Node& n : a) {
             const Array* c = n.array();
             if (!c) continue;
+            if (!sealed.empty() && std::find(sealed.begin(), sealed.end(), c) != sealed.end())
+                continue;
             const auto tag = !c->tag().empty() ? std::optional(c->tag()) : std::nullopt;
             const size_t len = path.size();
+            const size_t shut = sealed.size();
             if (tag) {
                 chain.push_back(*tag);
                 if (!path.empty()) path += '/';
@@ -1409,8 +1447,13 @@ struct RuleWalker {
                     if (s->name == *tag && governs(*s)) visit(*c, *s, path);
                 for (const Shape* s : keyed)
                     if (governs(*s)) visit(*c, *s, path);
+                for (const Shape* s : whole_by_tag)
+                    if (s->name == *tag && governs(*s)) seal(*c, *s);
+                for (const Shape* s : whole_keyed)
+                    if (governs(*s)) seal(*c, *s);
             }
             if (c->height() > 1) walk(*c);
+            sealed.resize(shut);
             if (tag) {
                 chain.pop_back();
                 path.resize(len);
@@ -1422,10 +1465,13 @@ struct RuleWalker {
 }  // namespace
 
 void each_ruled(const Array& tree, const Set& shapes, const RuleWalker::Visit& visit) {
-    RuleWalker w{visit, {}, {}, {}, {}};
+    RuleWalker w{visit, {}, {}, {}, {}, {}, {}, {}};
     for (const Shape& s : shapes.shapes()) {
+        const bool keyed = s.keyed && !s.at.empty();
+        if (std::any_of(s.fields.begin(), s.fields.end(), [](const Field& f) { return f.whole; }))
+            (keyed ? w.whole_keyed : w.whole_by_tag).push_back(&s);
         if (s.rules.empty()) continue;
-        (s.keyed && !s.at.empty() ? w.keyed : w.by_tag).push_back(&s);
+        (keyed ? w.keyed : w.by_tag).push_back(&s);
     }
     if (!w.keyed.empty() || !w.by_tag.empty()) w.walk(tree);
 }
@@ -1464,7 +1510,7 @@ void run(const Array& tree, const Set& shapes, Vec<Error>& errors, Vec<Error>& w
     Checker checker{shapes, errors,   warnings,   {},      0,  {},      {},      {},
                     {},     0,        {},         packs,   {}, false,   used,    {},
                     {},     key_uses, asset_uses, nullptr, {}, nullptr, nullptr, Checker::kAll,
-                    0,      {},       0,          {},      {}, {},      {}};
+                    0,      {},       0,          {},      {}, {},      {},      {}};
     prepare(checker, tree);
     if (checker.keys)
         checker.walk<true>(tree);
@@ -1548,7 +1594,7 @@ bool run_scoped(const Array& tree, const Set& shapes, const Scope& scope, Vec<Er
     Checker checker{shapes, errors,  warnings, {},      0,  {},      {},      {},
                     {},     0,       {},       packs,   {}, false,   nullptr, {},
                     {},     nullptr, nullptr,  nullptr, {}, nullptr, nullptr, Checker::kAll,
-                    0,      {},      0,        {},      {}, {},      {}};
+                    0,      {},      0,        {},      {}, {},      {},      {}};
     prepare(checker, tree);
     Checker::Visited visited;
     checker.scope = &visited;
@@ -1565,7 +1611,7 @@ bool run_scoped(const Array& tree, const Set& shapes, const Scope& scope, Vec<Er
         Checker finder{shapes, set_aside, also,    {},      0,  {},      {},      {},
                        {},     0,         {},      packs,   {}, false,   nullptr, {},
                        {},     nullptr,   nullptr, nullptr, {}, nullptr, &follow, Checker::kAll,
-                       0,      {},        0,       {},      {}, {},      {}};
+                       0,      {},        0,       {},      {}, {},      {},      {}};
         prepare(finder, tree);
         finder.walk<true>(tree);
         size_t from = 0;

@@ -497,7 +497,10 @@ int reference(const CommandLine& line, const CommandHooks& hooks) {
     // enabled layers declare.
     Str ref, tweaks, shapes = "null";
     tools::write_reference_json(l.ctx, detail::str_out(ref), &cfg.read_session());
-    baker::write_json(TweakRegistry::global(), detail::str_out(tweaks));
+    // The Config's own registry: a host may give each Config one. With none, no tweaks.
+    const TweakRegistry none;
+    const TweakRegistry* registry = cfg.tweak_registry();
+    baker::write_json(registry ? *registry : none, detail::str_out(tweaks));
 #if BAKER_HOST_SHAPE
     shape::Set set;
     shape::Report report;
@@ -506,6 +509,43 @@ int reference(const CommandLine& line, const CommandHooks& hooks) {
     shape::write_json(set, detail::str_out(shapes));
 #endif
     out("{\"reference\": " + ref + ", \"tweaks\": " + tweaks + ", \"shapes\": " + shapes + "}\n");
+    return 0;
+}
+
+// messages NAME [--baker-json]: what handles the message NAME and what sends it: the
+// classes and types (the loaded game's, after #autorun), the C++ senders the game declared,
+// and the script sites check finds in the data, the project's scenarios and objectives, and
+// the game's extra files. Text, or baker.message/1 JSON.
+int messages(const CommandLine& line, const CommandHooks& hooks) {
+    if (line.rest.size() != 1) {
+        err("messages takes NAME, one message's name: messages damage\n");
+        return kCommandError;
+    }
+    const Symbol name(line.rest[0]);
+    Loaded l(hooks);
+    if (!load(l, line)) return kCommandError;
+    const Config& cfg = l.live.config();
+    auto unreadable = [](const Error& e) {
+        err("messages: " + Str(describe(e)) + "\n");
+        return kCommandError;
+    };
+    sim::Book book;
+    if (auto r = read_book(l, book); !r) return unreadable(r.error());
+    List<Ref<Array>> trees;
+    if (hooks.extra_trees) {
+        auto t = hooks.extra_trees(cfg);
+        if (!t) return unreadable(t.error());
+        trees = std::move(*t);
+    }
+    Vec<const Array*> extra;
+    for (const Ref<Array>& t : book.trees) extra.push_back(t.get());
+    for (const Ref<Array>& t : trees) extra.push_back(t.get());
+    CheckReport report;
+    check(cfg, l.ctx, report, {}, std::span<const Array* const>(extra.data(), extra.size()));
+    if (line.json)
+        tools::write_message_json(l.ctx, name, report, stdout_sink());
+    else
+        tools::message_report(l.ctx, name, report, stdout_sink());
     return 0;
 }
 
@@ -520,7 +560,7 @@ int eval(const CommandLine& line, const CommandHooks& hooks) {
     if (hooks.reset) hooks.reset(l.ctx, line.seed);
     int status = 0;
     if (line.json) {
-        // One baker.reply/1.2 line per command, as a running game's console answers a
+        // One baker.reply/1.3 line per command, as a running game's console answers a
         // request: a tool reads a headless game and a live one the same way.
         int64_t id = 0;
         for (const std::string_view command : line.commands) {
@@ -1055,6 +1095,45 @@ const Array* at_path(const Array* root, std::string_view path) {
     return t;
 }
 
+#if BAKER_HOST_SHAPE
+// The field of `path` (dotted, from the root) that is whole, if the path reaches one: a field
+// a shape governing the array above it marks (@whole), whose children are its value, not
+// records. The shapes govern as the check finds them: by tag, by (@at ...), keyed, and
+// as another field's type or a list of it.
+std::optional<Symbol> whole_on(const shape::Set& set, std::string_view path) {
+    Vec<Symbol> chain;
+    Vec<const shape::Shape*> governing, elements, next, next_elements;
+    const auto matches = [&](const List<Symbol>& at) {
+        if (at.size() + 1 != chain.size()) return false;
+        for (size_t i = 0; i < at.size(); ++i)
+            if (at[i] != Symbol("*") && at[i] != chain[i]) return false;
+        return true;
+    };
+    for (size_t at = 0; at <= path.size();) {
+        const size_t dot = std::min(path.find('.', at), path.size());
+        const Symbol tag(path.substr(at, dot - at));
+        at = dot + 1;
+        next.clear();
+        next_elements.clear();
+        for (const shape::Shape* s : governing)
+            if (const shape::Field* f = s->field(tag)) {
+                if (f->whole) return tag;
+                const shape::Shape* typed = f->shape.empty() ? nullptr : set.find(f->shape);
+                if (typed && f->type == shape::Type::Shape) next.push_back(typed);
+                if (typed && f->type == shape::Type::List) next_elements.push_back(typed);
+            }
+        chain.push_back(tag);
+        for (const shape::Shape& s : set.shapes())
+            if (s.keyed ? matches(s.at) : s.name == tag && (s.at.empty() || matches(s.at)))
+                next.push_back(&s);
+        next.insert(next.end(), elements.begin(), elements.end());
+        std::swap(governing, next);
+        std::swap(elements, next_elements);
+    }
+    return std::nullopt;
+}
+#endif
+
 // A fresh ID from the system's random source: the library mints none.
 Str mint_id() {
     std::random_device rd;
@@ -1294,6 +1373,18 @@ int format(const CommandLine& line, const CommandHooks& hooks) {
     if (loaded) {
 #if BAKER_HOST_SHAPE
         want_renames(l.live.config(), wants);
+#endif
+#if BAKER_HOST_SHAPE
+        if (!line.mint.empty()) {
+            shape::Set set;
+            shape::Report report;
+            add_shapes(l.live.config(), set, report);
+            if (const auto whole = whole_on(set, line.mint)) {
+                err("format: '" + Str(line.mint) + "' is inside '" + Str(whole->str()) +
+                    "', which is one value ((@whole)): its children are not records\n");
+                return kCommandError;
+            }
+        }
 #endif
         if (!line.mint.empty() && !want_ids(l.live.config(), line.mint, wants)) {
             err("format: no layer of the stack has a table '" + Str(line.mint) + "'\n");
@@ -1666,6 +1757,7 @@ namespace {
 int dispatch(const CommandLine& line, const CommandHooks& hooks) {
     if (line.command == "check") return check(line, hooks);
     if (line.command == "reference") return reference(line, hooks);
+    if (line.command == "messages") return messages(line, hooks);
     if (line.command == "assets") return assets(line, hooks);
     if (line.command == "bake") return bake(line, hooks);
     if (line.command == "eval") return eval(line, hooks);
@@ -1699,7 +1791,7 @@ int run_command(const CommandLine& line, const CommandHooks& hooks) {
 
 std::string_view command_help() noexcept {
     return "The kit's flags begin --baker-; any other flag is the game's.\n"
-           "  check [--baker-strict-views]   baker.check/1.5 JSON; exit 1 on an error, a load\n"
+           "  check [--baker-strict-views]   baker.check/1.7 JSON; exit 1 on an error, a load\n"
            "                                 problem, a shape error, a missing asset, or an\n"
            "                                 undefined function;\n"
            "                                 --baker-strict-views: a compiled view's drift too\n"
@@ -1709,6 +1801,8 @@ std::string_view command_help() noexcept {
            "                                 stack image, for a shipped build to open\n"
            "  reference [--baker-json]       the script vocabulary, as Markdown; --baker-json:\n"
            "                                 {reference, tweaks, shapes} as Baker's JSON\n"
+           "  messages NAME [--baker-json]   what handles the message NAME and what sends it;\n"
+           "                                 --baker-json: baker.message/1\n"
            "  diff [--baker-layer L] [--baker-rows]\n"
            "                                 what layer L (default agent) changes; --baker-rows:\n"
            "                                 as rows a layer file can hold\n"
@@ -1719,7 +1813,7 @@ std::string_view command_help() noexcept {
            "  eval [--baker-seed N] [--baker-json] \"{command}\"...\n"
            "                                 each command's result, one a line, on the game\n"
            "                                 reset with the seed (default 1); --baker-json: one\n"
-           "                                 baker.reply/1.2 line each, as the console answers\n"
+           "                                 baker.reply/1.3 line each, as the console answers\n"
            "  sim [--baker-scenario NAME]... [--baker-seed N | --baker-seeds A-B]\n"
            "      [--baker-step-hz N] [--baker-json] [--baker-results DIR]\n"
            "                                 the project's scenarios, judged by its objectives;\n"

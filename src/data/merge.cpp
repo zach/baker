@@ -2,11 +2,20 @@
 #include "merge.hpp"
 #include "arena.hpp"
 #include "common/containers.hpp"
+#include "whole.hpp"
 
 #include <baker/record_id.hpp>
 
 #include <algorithm>
 #include <bit>
+
+#if defined(_MSC_VER)
+#define BAKER_MERGE_NOINLINE __declspec(noinline)
+#define BAKER_MERGE_INLINE __forceinline
+#else
+#define BAKER_MERGE_NOINLINE [[gnu::noinline]]
+#define BAKER_MERGE_INLINE [[gnu::always_inline]] inline
+#endif
 
 namespace baker {
 namespace detail {
@@ -59,7 +68,7 @@ bool has_values(const Array& a, size_t first) noexcept {
 // Whether `merged`, a rebuilt array's nodes, is `src` node for node: then `src` itself is
 // the result, and nothing need be built. Most rebuilds in a stack of layers are so: a
 // layer that sets every key of a section.
-bool same_nodes(const Vec<Node>& merged, const Array& src) noexcept {
+BAKER_MERGE_INLINE bool same_nodes(const Vec<Node>& merged, const Array& src) noexcept {
     if (merged.size() != src.size()) return false;
     for (size_t i = 0; i < merged.size(); ++i) {
         const Node& x = merged[i];
@@ -115,8 +124,8 @@ size_t meta_start(const Vec<Node>& dst, size_t first) noexcept {
 // and a drop matches each node of the run against the operands through their hashes, which
 // removes the first c nodes equal to a value that c operands name, as dropping them one at
 // a time would. One at a time was quadratic: 16,000 operands took 0.8 s.
-bool apply_verb(Vec<Node>& dst, Vec<SourceSpan>* spans, size_t dst_first, const Array& src,
-                Marker verb, SourceMap* map, Arena* arena) {
+BAKER_MERGE_NOINLINE bool apply_verb(Vec<Node>& dst, Vec<SourceSpan>* spans, size_t dst_first,
+                                     const Array& src, Marker verb, SourceMap* map, Arena* arena) {
     const size_t end = src.meta_first() ? src.meta_first() : src.size();
     if (end <= 2) return false;
     const size_t run = meta_start(dst, dst_first);
@@ -244,6 +253,62 @@ struct Index {
 
 }  // namespace
 
+// The merge, a friend of MergeScratch. `run<false>` is the merge as it was before merge rules;
+// `run<true>`, under them, keeps the chain of tags and replaces whole fields. The
+// choice is made once per merge, in merge_into, so a merge without rules pays nothing per key.
+struct WholeMerge {
+    template <bool Ruled>
+    static bool run(Vec<Node>& dst, Vec<SourceSpan>* spans, size_t dst_first, const Array& src,
+                    size_t src_first, MergePolicy policy, SourceMap* map, MergeScratch& scratch,
+                    Arena* arena);
+
+    // A whole field: `da`, the stack's, replaced in `merged` by `sa`, the layer's: the
+    // layer's values and tagged children, verbs inside resolved against nothing as in a new
+    // key, then the stack's metadata, into which the layer's merges key by key, as under a verb.
+    // `da`'s key stays. Spans move with their nodes; a cleaned array's have none.
+    static void replace_whole(Vec<Node>& merged, Vec<SourceSpan>* spans, const Array& da,
+                              const Array& sa, SourceMap* map, MergeScratch& scratch,
+                              Arena* arena) {
+        Ref<Array> clean;
+        const Array* s = &sa;
+        if (sa.has_marker()) {  // never null: the field's own verb took the other path
+            clean = without_markers(sa, arena);
+            s = clean.get();
+        }
+        const size_t dm = da.meta_first() ? da.meta_first() : da.size();
+        const size_t sm = s->meta_first() ? s->meta_first() : s->size();
+        const Node* d = da.nodes().data();
+        const Node* n = s->nodes().data();
+        if (spans) {
+            Vec<SourceSpan> below;
+            below.assign(spans->data() + dm, spans->data() + spans->size());
+            spans->resize(1);
+            for (size_t j = 1; j < sm; ++j) {
+                const SourceSpan* sp = s == &sa ? map->span(sa, j) : nullptr;
+                spans->push_back(sp ? *sp : SourceSpan{});
+            }
+            spans->insert(spans->end(), below.data(), below.data() + below.size());
+        }
+        merged.resize(1);
+        merged.insert(merged.end(), n + 1, n + sm);
+        merged.insert(merged.end(), d + dm, d + da.size());
+        if (sm < s->size()) {
+            scratch.level(scratch.depth_).tag = da.tag();
+            (void)run<true>(merged, spans, sm, *s, sm, MergePolicy::Overwrite, map, scratch, arena);
+        }
+    }
+
+    // Whether the stack's child `da`, which the layer's `sa` restates, is a whole field: one
+    // its rules name under the arrays the merge is inside, whose tags the levels above keep.
+    // Out of line, after the bit test, for a field name some rule mentions.
+    BAKER_MERGE_NOINLINE static bool is_whole(MergeScratch& scratch, Symbol field) {
+        Vec<Symbol>& chain = scratch.chain_;
+        chain.clear();
+        for (size_t d = 1; d < scratch.depth_; ++d) chain.push_back(scratch.level(d).tag);
+        return scratch.whole->governs({chain.data(), chain.size()}, field);
+    }
+};
+
 MergeScratch::Level& MergeScratch::level(size_t depth) {
     while (levels_.size() <= depth) levels_.push_back(Own<Level>::make(alloc_, alloc_));
     return *levels_[depth];
@@ -252,9 +317,10 @@ MergeScratch::Level& MergeScratch::level(size_t depth) {
 // The GDC 2005 slide shows (a (b 1)) merged with (a (b 2) (c 2)) giving (a (b 1) (c 2)).
 // The spec took that for a typo; for #merge it is not, and for Config layers the leaves
 // win. Both policies are here.
-bool merge_into(Vec<Node>& dst, Vec<SourceSpan>* spans, size_t dst_first, const Array& src,
-                size_t src_first, MergePolicy policy, SourceMap* map, MergeScratch& scratch,
-                Arena* arena) {
+template <bool Ruled>
+bool WholeMerge::run(Vec<Node>& dst, Vec<SourceSpan>* spans, size_t dst_first, const Array& src,
+                     size_t src_first, MergePolicy policy, SourceMap* map, MergeScratch& scratch,
+                     Arena* arena) {
     struct Depth {
         MergeScratch& s;
         explicit Depth(MergeScratch& m) : s(m) { ++s.depth_; }
@@ -405,8 +471,27 @@ bool merge_into(Vec<Node>& dst, Vec<SourceSpan>* spans, size_t dst_first, const 
             else
                 merged_spans.assign(da.size(), SourceSpan{});
         }
-        if (!merge_into(merged, map ? &merged_spans : nullptr, 1, *sa, 1, policy, map, scratch,
-                        arena)) {
+        // Under merge rules, a field they name whole is replaced, out of line; without
+        // them, `whole` stays false, and this is the merge as it was. A whole field counts
+        // as the layer's values.
+        bool whole = false;
+        if constexpr (Ruled) {
+            // The rules: a bit test of the field's name, and for a name some rule mentions, a
+            // match of its place; a field carrying its own #append or #drop is changed as
+            // any list is. Below this child, its tag is the chain's next.
+            const Symbol name = da.tag();
+            whole = scratch.whole->mentions(name) && verb_of(*sa) == Marker::None &&
+                    is_whole(scratch, name);
+            level.tag = name;
+            if (whole) {
+                replace_whole(merged, map ? &merged_spans : nullptr, da, *sa, map, scratch, arena);
+            } else if (!run<true>(merged, map ? &merged_spans : nullptr, 1, *sa, 1, policy, map,
+                                  scratch, arena)) {
+                merged.clear();
+                continue;
+            }
+        } else if (!run<false>(merged, map ? &merged_spans : nullptr, 1, *sa, 1, policy, map,
+                               scratch, arena)) {
             merged.clear();
             continue;
         }
@@ -414,7 +499,7 @@ bool merge_into(Vec<Node>& dst, Vec<SourceSpan>* spans, size_t dst_first, const 
             dst[found] = src[j];  // the incoming array is the result: share it
         } else {
             // A rebuilt array is located where its values came from.
-            const bool from_src = policy == MergePolicy::Overwrite && has_values(*sa, 1);
+            const bool from_src = (policy == MergePolicy::Overwrite && has_values(*sa, 1)) || whole;
             const Array& at = from_src ? *sa : da;
             Ref<Array> rebuilt = arena ? arena->make_array(merged, at.file(), at.line())
                                        : Array::make_from(merged, at.file(), at.line());
@@ -454,6 +539,15 @@ bool merge_into(Vec<Node>& dst, Vec<SourceSpan>* spans, size_t dst_first, const 
         if (spans) spans->resize(out);
     }
     return changed;
+}
+
+bool merge_into(Vec<Node>& dst, Vec<SourceSpan>* spans, size_t dst_first, const Array& src,
+                size_t src_first, MergePolicy policy, SourceMap* map, MergeScratch& scratch,
+                Arena* arena) {
+    return scratch.whole ? WholeMerge::run<true>(dst, spans, dst_first, src, src_first, policy, map,
+                                                 scratch, arena)
+                         : WholeMerge::run<false>(dst, spans, dst_first, src, src_first, policy,
+                                                  map, scratch, arena);
 }
 
 Ref<Array> merge(const Array& base, const Array& over, MergePolicy policy, MergeScratch& scratch) {

@@ -262,7 +262,7 @@ void register_task_builtins(Context& ctx) {
                         ErrorCode::Refused));
         });
         if (!r) continue;
-        r->doc(w.doc).usage(w.usage);
+        r->doc(w.doc).usage(w.usage).evaluates_once();  // nothing, outside a task
     }
 }
 

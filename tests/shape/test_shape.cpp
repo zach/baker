@@ -340,7 +340,7 @@ TEST_CASE("a symbol field lists the symbols it allows, (one_of ...)") {
     CHECK_FALSE(check_text("#shape (s (n symbol (@one_of a 2)))").ok());
 }
 
-// --- As JSON, baker.shapes/1.8. ---
+// --- As JSON, baker.shapes/1.9. ---
 
 TEST_CASE("the shapes as JSON: each shape and its fields") {
     shape::Set shapes;
@@ -348,12 +348,13 @@ TEST_CASE("the shapes as JSON: each shape and its fields") {
     add_text(shapes,
              "#shape (boss_phase (@at bosses * phases) (@keyed)\n"
              "      (enter_at float (@range 0 1) (@step 0.05) (@desc \"HP fraction\"))\n"
-             "      (adds (list symbol) (@optional)))\n",
+             "      (adds (list symbol) (@optional))\n"
+             "      (when any (@whole)))\n",
              "shapes.dta", report);
     REQUIRE(report.errors.empty());
     std::string json;
     shape::write_json(shapes, string_out(json));
-    CHECK(json.rfind("{\n  \"schema\": \"baker.shapes/1.8\",\n  \"shapes\": [\n", 0) == 0);
+    CHECK(json.rfind("{\n  \"schema\": \"baker.shapes/1.9\",\n  \"shapes\": [\n", 0) == 0);
     CHECK(json.find(
               R"j({"name": "boss_phase", "at": ["bosses", "*", "phases"], "keyed": true, )j"
               R"j("view": false, "cxx_name": "", "file": "shapes.dta", "line": 1, "fields": [)j") !=
@@ -363,8 +364,10 @@ TEST_CASE("the shapes as JSON: each shape and its fields") {
             R"j({"name": "enter_at", "type": "float", "element": "", "count": null, "shape": "", "table": "", "asset": "", )j"
             R"j("optional": false, "range": [0.0, 1.0], "step": 0.05, "kind": "", )j"
             R"j("desc": "HP fraction", "note": "", "one_of": [], "view": true, "cxx": "", "cxx_name": "", )j"
-            R"j("renamed_from": [], )j"
+            R"j("renamed_from": [], "whole": false, )j"
             R"j("file": "shapes.dta", "line": 2})j") != std::string::npos);
+    CHECK(json.find(R"j("renamed_from": [], "whole": true, "file": "shapes.dta", "line": 4})j") !=
+          std::string::npos);
     CHECK(
         json.find(R"j({"name": "adds", "type": "list", "element": "symbol", "count": null, )j"
                   R"j("shape": "", "table": "", "asset": "", "optional": true, "range": null,)j") !=
@@ -888,11 +891,12 @@ TEST_CASE(
           std::string::npos);
     CHECK(
         json.find(
-            R"j("view": false, "cxx": "", "cxx_name": "", "renamed_from": [], "file": "t.dta", "line": 4})j") !=
+            R"j("view": false, "cxx": "", "cxx_name": "", "renamed_from": [], "whole": false, "file": "t.dta", "line": 4})j") !=
         std::string::npos);
-    CHECK(json.find(
-              R"j("view": true, "cxx": "uint16", "cxx_name": "", "renamed_from": [], "file")j") !=
-          std::string::npos);
+    CHECK(
+        json.find(
+            R"j("view": true, "cxx": "uint16", "cxx_name": "", "renamed_from": [], "whole": false, "file")j") !=
+        std::string::npos);
 }
 
 TEST_CASE("the view words are checked: a flag is (@view) or (@view no), @cxx is a closed list") {

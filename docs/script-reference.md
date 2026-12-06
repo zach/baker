@@ -108,7 +108,7 @@ A parameter in [brackets] is optional, `unevaluated` is passed as written, and
 
 - `{class Name (method ($params...) body...)...}` → value
 
-*Native.* `{class Name (method ($params...) body...) ...}`: script handlers. If `Name` is a bound C++ type, they apply to its objects and are tried before its C++ methods; otherwise `Name` is a script class for `new`. In a handler, `$this` is the object and `[name]` its property or parameter.
+*Native.* `{class Name (method ($params...) body...) ...}`: script handlers. If `Name` is a bound C++ type, they apply to its objects and are tried before its C++ methods; otherwise `Name` is a script class for `new`. In a handler, `$this` is the object and `[name]` its property or parameter. `(@handles name...)` declares the messages the class handles, for `check`; dispatch never reads it.
 
 ### `config.clear_scratch`
 
@@ -265,7 +265,7 @@ A parameter in [brackets] is optional, `unevaluated` is passed as written, and
 
 - `{extend Name (method ($params...) body...)...}` → value
 
-*Native.* `{extend Name (method ($params...) body...) ...}`: adds script handlers to a class, replacing only those of the same name, so another file (a task pack) can add one. `Name` is a `{class}` or a bound C++ type. Run it after the `{class}`: a redefinition replaces every handler.
+*Native.* `{extend Name (method ($params...) body...) ...}`: adds script handlers to a class, replacing only those of the same name, so another file (a task pack) can add one. `Name` is a `{class}` or a bound C++ type. Run it after the `{class}`: a redefinition replaces every handler. A `(@handles name...)` adds to the class's declared messages.
 
 ### `func`
 

@@ -66,8 +66,9 @@ BAKER_COLD Expected<Node> too_deep(const Array& command, uint32_t depth, uintptr
                     detail::decimal(static_cast<int64_t>(used / 1024)) + " KB of stack)");
 }
 
-BAKER_COLD Expected<Node> out_of_steps(const Array& command) {
-    return fail(command, ErrorCode::Limit, "the step budget ran out (Context::set_step_budget)");
+BAKER_COLD Expected<Node> out_of_steps(const Array& command, uint64_t budget) {
+    const auto n = static_cast<int64_t>(budget > INT64_MAX ? INT64_MAX : budget);
+    return fail(command, ErrorCode::Limit, "the step budget of " + detail::decimal(n) + " ran out");
 }
 
 BAKER_COLD Expected<Node> bad_arity(const Array& command, Symbol name, const detail::Overload& o,
@@ -241,12 +242,6 @@ Expected<Node> Context::Impl::eval(const Node& n) {
 
 BAKER_INLINE Expected<Node> Context::Impl::call_body(const Array& command, Counters** counted) {
     if (command.empty()) return bad_head(command);
-    // A step a call (Context::set_step_budget). At 0, the hook may grant more.
-    if constexpr (kStepBudget) {
-        if (steps-- == 0) [[unlikely]] {
-            if (!more_steps()) return out_of_steps(command);
-        }
-    }
     // The head names a function, or is an object: named, an Object node, or a command or
     // variable that evaluates to one ("Object commands evaluate slot 0").
     const Node& head = command[0];
@@ -273,6 +268,15 @@ BAKER_INLINE Expected<Node> Context::Impl::call_body(const Array& command, Count
         target = r->object_handle();
     } else {
         return bad_head(command);
+    }
+    // The call's steps (Context::set_step_budget): a function's declared cost, from its hot
+    // fields (FuncRef::cost), or one for a message. Short, and the hook may grant more.
+    if constexpr (kStepBudget) {
+        const uint64_t cost = f ? f->cost : 1;
+        if (steps < cost) [[unlikely]] {
+            if (!more_steps(cost)) return out_of_steps(command, stopped_budget);
+        }
+        steps -= cost;
     }
     // Deep recursion is an error, not a crash: at most kMaxDepth calls, and at most
     // stack_budget bytes of stack below the outermost one (a debug build's frames are large).
@@ -455,6 +459,159 @@ Expected<Node> Context::run(std::span<const Node> nodes) {
     return r;
 }
 
+Expected<Node> Context::eval(const Node& node, const EvalLimits& limits) {
+    StepLimit limit(*impl_, limits.steps);
+    if (!limits.atomic) return eval(node);
+    Scope scope(*this);
+    Expected<Node> r = impl_->run_atomic(std::span<const Node>(&node, 1));
+    if (impl_->unsettled && impl_->depth == 0) impl_->settle();
+    return r;
+}
+
+Expected<Node> Context::run(std::span<const Node> nodes, const EvalLimits& limits) {
+    StepLimit limit(*impl_, limits.steps);
+    if (!limits.atomic) return run(nodes);
+    Scope scope(*this);
+    Expected<Node> r = impl_->run_atomic(nodes);
+    if (impl_->unsettled && impl_->depth == 0) impl_->settle();
+    return r;
+}
+
+// --- The journal of an atomic evaluation. ---
+
+Expected<Node> Context::Impl::run_atomic(std::span<const Node> nodes) {
+    const JournalMark mark = open_journal();
+    Expected<Node> r = nodes.size() == 1 ? eval(nodes[0]) : run(nodes);
+    close_journal(mark, r.has_value());
+    return r;
+}
+
+Context::Impl::JournalMark Context::Impl::open_journal() {
+    if (journaling++ == 0) journal_saved = saved.size();
+    return {journal.size(), deferred.size(), journal_functions.size(), journal_classes.size(),
+            saved.size()};
+}
+
+void Context::Impl::close_journal(const JournalMark& m, bool ok) {
+    const uint32_t open = journaling;
+    journaling = 0;  // what an undo does is not recorded
+    if (!ok) {
+        // Its {delete}s, and removals natives asked for, are dropped; then each change is
+        // undone, newest first.
+        deferred.erase(deferred.begin() + static_cast<ptrdiff_t>(m.deferred), deferred.end());
+        for (size_t i = journal.size(); i-- > m.journal;) {
+            Undo& u = journal[i];
+            switch (u.kind) {
+                case Undo::Kind::Cell:
+                    // A call of this evaluation bound the cell: its binding is gone already.
+                    if (u.bound == SIZE_MAX || u.bound < m.saved) *u.cell = std::move(u.old);
+                    break;
+                case Undo::Kind::Param:
+                    if (Slot* s = slot(u.object); s && s->object->params_) {
+                        auto& items = s->object->params_->items;
+                        for (size_t k = 0; k < items.size(); ++k)
+                            if (items[k].first == u.name) {
+                                if (u.existed)
+                                    items[k].second = std::move(u.old);
+                                else
+                                    items.erase(items.begin() + static_cast<ptrdiff_t>(k));
+                                break;
+                            }
+                    }
+                    break;
+                case Undo::Kind::Made:
+                    if (ticking || depth)
+                        defer_removal(u.object);
+                    else
+                        remove_now(u.object);
+                    break;
+                case Undo::Kind::Function: restore(journal_functions[u.index]); break;
+                case Undo::Kind::Class: restore(journal_classes[u.index], true); break;
+                case Undo::Kind::Spawn: u.scheduler->cancel(u.task); break;
+                case Undo::Kind::Cancel: break;  // never made
+                case Undo::Kind::Native: u.rollback(u.user, true); break;
+            }
+        }
+        journal.erase(journal.begin() + static_cast<ptrdiff_t>(m.journal), journal.end());
+        journal_functions.erase(journal_functions.begin() + static_cast<ptrdiff_t>(m.functions),
+                                journal_functions.end());
+        journal_classes.erase(journal_classes.begin() + static_cast<ptrdiff_t>(m.classes),
+                              journal_classes.end());
+    }
+    if (open == 1) {
+        // The outermost succeeded, or has undone everything: what waited for it now runs,
+        // and the journal is forgotten, its storage kept.
+        for (Undo& u : journal) {
+            if (u.kind == Undo::Kind::Cancel) u.scheduler->cancel(u.task);
+            if (u.kind == Undo::Kind::Native) u.rollback(u.user, false);
+        }
+        journal.clear();
+        journal_functions.clear();
+        journal_classes.clear();
+    }
+    journaling = open - 1;
+}
+
+void Context::Impl::note_cell(Node* cell) {
+    Undo u;
+    u.kind = Undo::Kind::Cell;
+    u.cell = cell;
+    // The binding that holds it, if a call of an open atomic evaluation made it: innermost.
+    for (size_t i = saved.size(); i-- > journal_saved;)
+        if (saved[i].first == cell) {
+            u.bound = i;
+            break;
+        }
+    u.old = *cell;
+    journal.push_back(std::move(u));
+}
+
+void Context::Impl::note_param(ObjectBase& object, Symbol name) {
+    Undo u;
+    u.kind = Undo::Kind::Param;
+    u.object = object.handle_;
+    u.name = name;
+    if (object.params_)
+        for (const auto& [k, v] : object.params_->items)
+            if (k == name) {
+                u.existed = true;
+                u.old = v;
+                break;
+            }
+    journal.push_back(std::move(u));
+}
+
+void Context::Impl::note_made(ObjectHandle h) {
+    Undo u;
+    u.kind = Undo::Kind::Made;
+    u.object = h;
+    journal.push_back(std::move(u));
+}
+
+void Context::Impl::note_spawn(Scheduler& s, TaskHandle task) {
+    Undo u;
+    u.kind = Undo::Kind::Spawn;
+    u.scheduler = &s;
+    u.task = task;
+    journal.push_back(std::move(u));
+}
+
+void Context::Impl::note_cancel(Scheduler& s, TaskHandle task) {
+    Undo u;
+    u.kind = Undo::Kind::Cancel;
+    u.scheduler = &s;
+    u.task = task;
+    journal.push_back(std::move(u));
+}
+
+void Context::Impl::note_rollback(Args::Rollback undo, void* user) {
+    Undo u;
+    u.kind = Undo::Kind::Native;
+    u.rollback = undo;
+    u.user = user;
+    journal.push_back(std::move(u));
+}
+
 List<Error> Context::run_autorun(std::span<const Node> commands) {
     impl_->retract_autorun();
     impl_->in_autorun = true;
@@ -505,7 +662,8 @@ void Context::set_stack_budget(size_t bytes) noexcept {
 }
 
 void Context::set_step_budget(uint64_t steps) noexcept {
-    impl_->steps = steps;
+    impl_->set_context_steps(steps, false);
+    impl_->step_budget = steps;
     impl_->steps_out = steps == 0;
 }
 
@@ -518,22 +676,70 @@ void Context::set_step_hook(StepHook hook, void* user) noexcept {
     impl_->step_user = user;
 }
 
-// The decrement that found 0 wrapped: back to 0, so the hook sees what is left and a budget
-// it sets stands; its grant adds to that. A call the hook makes runs on what it set, and
-// cannot ask the hook again. Then one step for the call that asked.
-BAKER_COLD bool Context::Impl::more_steps() {
-    steps = 0;
+// Each level's budget left is its count plus its slack, and each level's count is the one
+// inside it plus that one's extra; a decrement moves every level alike. So a change to the
+// Context's own count reads the budgets left from the innermost out, then sets each level's
+// count from the outermost in, as the smaller of the level outside and its budget left.
+namespace {
+uint64_t recount(Context::Impl::StepScope* s, uint64_t context) {
+    if (!s) return context;
+    const uint64_t outer = recount(s->outer, context);
+    const uint64_t count = outer < s->cap ? outer : s->cap;
+    s->extra = outer - count;
+    s->slack = s->cap - count;
+    return count;
+}
+}  // namespace
+
+void Context::Impl::set_context_steps(uint64_t n, bool add) {
+    uint64_t context = steps;
+    for (StepScope* s = step_scope; s; s = s->outer) {
+        s->cap = context + s->slack;
+        context += s->extra;
+    }
+    if (add) n = context > kUnlimitedSteps - n ? kUnlimitedSteps : context + n;
+    steps = recount(step_scope, n);
+}
+
+// Fewer than `cost` steps are left. If an evaluation's own budget is what is short, the call
+// fails and the hook is not asked: that budget is hard. Otherwise the hook sees what is left
+// and a budget it sets stands; its grant adds to that. A call the hook makes runs on what it
+// set, and cannot ask the hook again. The caller then spends `cost`. A call that
+// fails spends what was left of the budget that was short, so the count is 0 after it, as
+// it was when every call cost one step.
+BAKER_COLD bool Context::Impl::more_steps(uint64_t cost) {
+    // The innermost level whose budget left (its count plus its slack) is short. A level
+    // whose budget has more is held by the one outside it, which is as short.
+    auto evaluation_short = [this, cost] {
+        uint64_t count = steps;
+        for (StepScope* s = step_scope; s; s = s->outer) {
+            if (count + s->slack < cost && s->limit != kUnlimitedSteps) {
+                stopped_budget = s->limit;
+                steps = 0;  // its levels inside it hold no more than it
+                s->slack = 0;
+                return true;
+            }
+            count += s->extra;
+            if (count >= cost) break;
+        }
+        return false;
+    };
+    if (evaluation_short()) return false;
     if (step_hook && !in_step_hook) {
         in_step_hook = true;
         const uint64_t granted = step_hook(step_user, self);
         in_step_hook = false;
-        steps = steps > kUnlimitedSteps - granted ? kUnlimitedSteps : steps + granted;
+        step_budget =
+            step_budget > kUnlimitedSteps - granted ? kUnlimitedSteps : step_budget + granted;
+        set_context_steps(granted, true);
     }
-    if (steps == 0) {
+    if (steps < cost) {
+        if (evaluation_short()) return false;
+        stopped_budget = step_budget;
+        set_context_steps(0, false);
         steps_out = true;
         return false;
     }
-    --steps;
     return true;
 }
 
@@ -861,6 +1067,10 @@ bool registered_match(const Context::Impl& impl, std::string_view type, Match& m
 
 }  // namespace
 
+bool detail::is_declared(const Overload& o) noexcept {
+    return o.thunk == &call_declared;
+}
+
 std::optional<Str> detail::build_described(Context::Impl& impl, Symbol name,
                                            std::span<const OverloadDescription> overloads,
                                            Vec<detail::Overload>& built,
@@ -944,7 +1154,41 @@ FuncRef& FuncRef::status(Status status, Symbol replacement) {
     return *this;
 }
 
+FuncRef& FuncRef::cost(uint32_t steps) {
+    auto* f = static_cast<Function*>(f_);
+    f->cost = steps;
+    f->cost_kind = CostKind::Declared;
+    return *this;
+}
+
+FuncRef& FuncRef::cost_unbounded() {
+    static_cast<Function*>(f_)->cost_kind = CostKind::Unbounded;
+    return *this;
+}
+
+FuncRef& FuncRef::evaluates_once() {
+    static_cast<Function*>(f_)->evaluates_once = true;
+    return *this;
+}
+
 // --- Args, Raw, VarRef ---
+
+Expected<void> Args::spend(uint64_t steps) const {
+    if constexpr (kStepBudget) {
+        Context::Impl& impl = ctx_->impl();
+        if (!impl.spend(steps))
+            return Unexpected(out_of_steps(*command_, impl.stopped_budget).error());
+    }
+    return {};
+}
+
+void Args::on_rollback(Rollback undo, void* user) const {
+    Context::Impl& impl = ctx_->impl();
+    if (impl.journaling)
+        impl.note_rollback(undo, user);
+    else
+        undo(user, false);
+}
 
 Expected<Node> Args::eval_node(const Node& n) const {
     Expected<Node> r = ctx_->impl().eval(n);
@@ -1055,7 +1299,7 @@ Expected<Raw<Var>> read_var(const Args& a, size_t i) {
         return Unexpected(a.error("argument " + detail::decimal(static_cast<int64_t>(i + 1)) +
                                   " of " + quoted(a.name()) + " must be a $variable, not " +
                                   Str(type_name(n.type()))));
-    return Raw<Var>(a.context().impl().cell(n.var_name()), n.var_name());
+    return Raw<Var>(a.context(), a.context().impl().cell(n.var_name()), n.var_name());
 }
 }  // namespace detail
 

@@ -124,6 +124,16 @@ TEST_CASE("a Config allocates through its allocator, and nothing through operato
             ok = config.push_layer("base", "base.dta").has_value();
             ok = ok && config.push_layer("over", "over.dta").has_value();
             ok = ok && config.get<int>(baker::Path("window/width")).value_or(0) == 800;
+            // A whole field: the rules on the session, the merge's replace.
+            ok = ok && config
+                           .push_layer_text("rules",
+                                            "#shape (gate (when any (@whole)))\n"
+                                            "(gate (when (all lit (not wet))))")
+                           .has_value();
+            // Not 23 characters: libc++ 18 allocates a 23-character string one byte larger
+            // than it later frees, which a counting allocator reports as a leak.
+            ok = ok && config.push_layer_text("gate", "(gate (when (any key wet)))").has_value();
+            ok = ok && config.root()->try_find("gate")->try_find("when")->size() == 2;
             ok = ok && baker::tools::explain(config, baker::Path("window/width")).has_value();
             ok = ok && baker::tools::explain(config, baker::Path("speed"))
                            .has_value();  // the code default

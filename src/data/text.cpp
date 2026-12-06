@@ -285,6 +285,9 @@ Str format_double(double v) {
 #if BAKER_FORMAT_FALLBACK
     return format_double_fallback(v);
 #else
+    // Every NaN as "nan", as the fallback writes it: std::to_chars writes the sign bit, which
+    // 0.0 / 0.0 sets on x86 and clears on ARM.
+    if (std::isnan(v)) return "nan";
     char buf[64];
     auto r = std::to_chars(buf, buf + sizeof buf, v);
     return Str(buf, r.ptr);

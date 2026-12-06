@@ -1,4 +1,4 @@
-# Replies for tools: schema `baker.reply/1.2`
+# Replies for tools: schema `baker.reply/1.3`
 
 `baker::eval_request(ctx, line, sink)` evaluates one line from a tool (a console client, an
 editor, an agent's bridge) and writes one line of JSON. A tool sends a request, reads one
@@ -7,9 +7,9 @@ line back, and never parses Baker text unless it wants to.
 ```cpp
 std::string reply;
 baker::eval_request(ctx, "(7 {config.source player.speed})", baker::string_out(reply));
-// {"schema":"baker.reply/1.2","id":7,"ok":true,
+// {"schema":"baker.reply/1.3","id":7,"ok":true,
 //  "text":"(source (layer default) (file \"default.dta\") (line 3))",
-//  "value":{"layer":"default","file":"default.dta","line":3}}
+//  "value":{"layer":"default","file":"default.dta","line":3},"steps":1}
 ```
 
 (The reply is one line; it is wrapped here to fit.)
@@ -30,15 +30,24 @@ no JSON.
 
 | Field | Type | Contents |
 |---|---|---|
-| `schema` | string | `"baker.reply/1.2"` |
+| `schema` | string | `"baker.reply/1.3"` |
 | `id` | number, string, or `null` | the request's ID |
 | `ok` | bool | whether the command succeeded |
 | `text` | string | on success: the result, printed as Baker text. **The authority**: it reads back as the same value. |
 | `value` | any | on success: the result projected to JSON (below). Lossy by design. |
 | `error` | object | on failure: `code`, `file`, `line`, `column` (1-based, in characters; 0 if unknown; 1.1), `path`, `message`, and `stack` |
+| `steps` | number or `null` | the steps the request spent, whether it succeeded or not (1.3); `null` in a build that counts none (`BAKER_STEP_BUDGET` off) |
 
 1.2 adds no field: a path to metadata is spelled with its sigil, `player.speed.@desc`, as
 the data spells it.
+
+1.3 adds `steps`, counted as the step budget counts them: a call is a step, plus what a
+native function declares it costs. A tool can compare it with an estimate, or give a
+request its own budget: `eval_request(ctx, line, sink, {.steps = 10000})` runs the request
+on at most that many steps, and a request that runs out gets an error reply, `Limit`,
+"the step budget of 10000 ran out", while the Context keeps the rest of its own count.
+With `{.atomic = true}` a request that fails undoes what it changed before its error reply
+([language](language.md#steps)); the reply itself is the same.
 
 `error.stack` lists the script calls the error unwound through, innermost first. Each one
 has `function`, `on` (the object it was sent to, or `""`), `file` and `line`.

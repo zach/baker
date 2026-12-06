@@ -53,7 +53,7 @@ void write_json(const Set& shapes, TextSink text) {
     for (const Shape& sh : shapes.shapes()) ss.push_back(&sh);
     std::sort(ss.begin(), ss.end(),
               [](const Shape* a, const Shape* b) { return a->name.str() < b->name.str(); });
-    Str out = "{\n  \"schema\": \"baker.shapes/1.8\",\n  \"shapes\": [";
+    Str out = "{\n  \"schema\": \"baker.shapes/1.9\",\n  \"shapes\": [";
     for (size_t i = 0; i < ss.size(); ++i) {
         const Shape& sh = *ss[i];
         out += i ? ",\n    {\"name\": " : "\n    {\"name\": ";
@@ -106,7 +106,7 @@ void write_json(const Set& shapes, TextSink text) {
             detail::json_string(out, f.cxx_name.str());
             out += ", \"renamed_from\": ";
             detail::json_names(out, f.renamed_from.items());
-            out += ", \"file\": ";
+            out += Str(", \"whole\": ") + (f.whole ? "true" : "false") + ", \"file\": ";
             detail::json_string(out, f.file.str());
             out += ", \"line\": " + detail::decimal(f.line) + "}";
         }

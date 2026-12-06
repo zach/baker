@@ -100,6 +100,29 @@ struct Step {
     Config& cfg;
 };
 
+// What a config.set replaced, for an atomic evaluation (EvalLimits::atomic): the path's
+// scratch values, or none. Undone, it sets them again, or clears the path from scratch.
+struct SetUndo {
+    SetUndo(Config& c, std::string_view p, const Allocator& a) : cfg(c), path(p), alloc(a) {}
+    Config& cfg;
+    Str path;
+    std::optional<RowValues> old;
+    Allocator alloc;
+
+    static void run(void* user, bool undo) {
+        auto* u = static_cast<SetUndo*>(user);
+        if (undo) {
+            const Step step(u->cfg, "config.set");
+            if (u->old)
+                (void)u->cfg.set(Path(u->path), u->old->nodes());
+            else
+                (void)u->cfg.clear_scratch(u->path);
+        }
+        const Allocator alloc = u->alloc;
+        detail::destroy(alloc, u);
+    }
+};
+
 Expected<Node> explain_node(Config& cfg, std::string_view path) {
     auto entries = explain(cfg, Path(path));
     if (!entries) return Unexpected(std::move(entries).error());
@@ -153,8 +176,12 @@ Expected<Node> report_node(Expected<WriteReport> r) {
 Expected<void> bind_config_tools(Context& ctx, Config& cfg, const ConfigToolOptions& options) {
     const Rc<Tools> tools = Rc<Tools>::make(ctx.allocator(), cfg, ctx.allocator());
     Expected<void> status;
-    // `usage`: the call as written, with its arguments named (FuncRef::usage).
-    auto bind = [&](const char* name, const char* usage, auto&& f, const char* doc) {
+    // `usage`: the call as written, with its arguments named (FuncRef::usage). `unbounded`:
+    // for cost_bound, a command whose work only the stack can say (a walk of a layer's rows),
+    // or that changes the stack, which runs the reload callbacks, the host's code, and so
+    // perhaps script (FuncRef::cost_unbounded).
+    auto bind = [&](const char* name, const char* usage, auto&& f, const char* doc,
+                    bool unbounded = false) {
         if (!status) return;
         auto r = ctx.func(Symbol(name), std::forward<decltype(f)>(f));
         if (!r) {
@@ -162,6 +189,7 @@ Expected<void> bind_config_tools(Context& ctx, Config& cfg, const ConfigToolOpti
             return;
         }
         r->doc(doc).usage(usage);
+        if (unbounded) r->cost_unbounded();
     };
 
     // --- Reading: in every build. ---
@@ -246,7 +274,8 @@ Expected<void> bind_config_tools(Context& ctx, Config& cfg, const ConfigToolOpti
         "(op) if it composes or removes, the values below it (under a verb, the list it "
         "changes), its file and line, whether a layer above shadows it, and (stale 1) when its "
         "(@was ...) pin no longer names the values below, and (folded N) when N more of the "
-        "layer's children with the row's tag merge into its record.");
+        "layer's children with the row's tag merge into its record.",
+        true);
     bind(
         "config.diff", "{config.diff layer_a layer_b}",
         [tools](Name a, Name b) -> Expected<Node> {
@@ -269,7 +298,8 @@ Expected<void> bind_config_tools(Context& ctx, Config& cfg, const ConfigToolOpti
         },
         "The paths two layers set differently, with each one's values, one child each (absent: "
         "not set), verb (op_a, op_b), and the children each folds into its record (folded_a, "
-        "folded_b).");
+        "folded_b).",
+        true);
 
     if constexpr (!kShipping) {
         // --- Live edits and telemetry: development builds only. ---
@@ -284,13 +314,22 @@ Expected<void> bind_config_tools(Context& ctx, Config& cfg, const ConfigToolOpti
                 }
                 if (nodes.empty())
                     return Unexpected(make_error(ErrorCode::Type, "config.set needs a value"));
+                auto* undo = detail::create<SetUndo>(values.context().allocator(), tools->cfg,
+                                                     path.text, values.context().allocator());
+                if (auto was = explain(tools->cfg, Path(path.text)))
+                    for (const ExplainEntry& e : *was)
+                        if (e.layer == Symbol("scratch")) undo->old = e.values;
                 const Step step(tools->cfg, "config.set");
                 auto r = tools->cfg.set(Path(path.text),
                                         std::span<const Node>(nodes.data(), nodes.size()));
-                if (!r) return Unexpected(std::move(r).error());
+                if (!r) {
+                    SetUndo::run(undo, false);
+                    return Unexpected(std::move(r).error());
+                }
+                values.on_rollback(&SetUndo::run, undo);  // what it replaced, if it fails
                 return nodes.size() == 1 ? nodes[0] : list(nodes);
             },
-            "Tunes a path live, in the scratch layer; returns the value set.");
+            "Tunes a path live, in the scratch layer; returns the value set.", true);
         bind(
             "config.clear_scratch", "{config.clear_scratch path}",
             [tools](Name path) -> Expected<Node> {
@@ -307,7 +346,8 @@ Expected<void> bind_config_tools(Context& ctx, Config& cfg, const ConfigToolOpti
                 return Node(int64_t{1});
             },
             "Drops a path's live edit, so its value is the files' again, and the journal "
-            "records it reverted; returns 1 if there was an edit to drop, 0 if not.");
+            "records it reverted; returns 1 if there was an edit to drop, 0 if not.",
+            true);
         bind(
             "config.toggle", "{config.toggle layer}",
             [tools](Name layer) -> Expected<Node> {
@@ -316,7 +356,7 @@ Expected<void> bind_config_tools(Context& ctx, Config& cfg, const ConfigToolOpti
                 if (!r) return Unexpected(std::move(r).error());
                 return Node(int64_t{*r});
             },
-            "Turns a layer (or scratch) off or on; returns 1 if it is now enabled.");
+            "Turns a layer (or scratch) off or on; returns 1 if it is now enabled.", true);
         bind(
             "config.reload", "{config.reload}",
             [tools]() -> Expected<Node> {
@@ -325,7 +365,7 @@ Expected<void> bind_config_tools(Context& ctx, Config& cfg, const ConfigToolOpti
                 if (!r) return Unexpected(std::move(r).error());
                 return Node(int64_t{*r});
             },
-            "Re-reads changed files now; returns 1 if anything changed.");
+            "Re-reads changed files now; returns 1 if anything changed.", true);
         bind(
             "config.digest", "{config.digest}",
             [tools]() -> Node {
@@ -376,7 +416,8 @@ Expected<void> bind_config_tools(Context& ctx, Config& cfg, const ConfigToolOpti
                 return list(out);
             },
             "The live edits of this session, oldest first, each with its old and new values, "
-            "where the old one came from, and its fate; [since_ns] keeps the later ones.");
+            "where the old one came from, and its fate; [since_ns] keeps the later ones.",
+            true);
         bind(
             "config.loop", "{config.loop}",
             [tools]() -> Node {
@@ -434,7 +475,7 @@ Expected<void> bind_config_tools(Context& ctx, Config& cfg, const ConfigToolOpti
                 return Unexpected(
                     make_error(ErrorCode::NotFound, "no snapshot named '" + Str(name.str()) + "'"));
             },
-            "Returns to a named snapshot.");
+            "Returns to a named snapshot.", true);
         bind(
             "config.undo", "{config.undo}",
             [tools]() -> Expected<Node> {
@@ -444,7 +485,8 @@ Expected<void> bind_config_tools(Context& ctx, Config& cfg, const ConfigToolOpti
             },
             "Returns to before the latest transaction of the change log (config.set_change_history "
             "turns it on): a command, a drag, a promotion as one step. The files a promotion "
-            "wrote stay written.");
+            "wrote stay written.",
+            true);
         bind(
             "config.redo", "{config.redo}",
             [tools]() -> Expected<Node> {
@@ -452,7 +494,7 @@ Expected<void> bind_config_tools(Context& ctx, Config& cfg, const ConfigToolOpti
                 if (!r) return Unexpected(std::move(r).error());
                 return Node(int64_t{1});
             },
-            "Applies the latest undone transaction again.");
+            "Applies the latest undone transaction again.", true);
         bind(
             "config.set_change_history", "{config.set_change_history capacity}",
             [tools](int64_t capacity) -> Node {
@@ -469,7 +511,8 @@ Expected<void> bind_config_tools(Context& ctx, Config& cfg, const ConfigToolOpti
                     return report_node(tools->cfg.write_back(Path(path.text)));
                 },
                 "Writes a live-tuned value back to the line it came from; returns the lines "
-                "written and any refusals.");
+                "written and any refusals.",
+                true);
             bind(
                 "config.promote", "{config.promote from to}",
                 [tools](Name from, Name to) {
@@ -477,7 +520,8 @@ Expected<void> bind_config_tools(Context& ctx, Config& cfg, const ConfigToolOpti
                     return report_node(tools->cfg.promote(from.text, to.text));
                 },
                 "Writes everything a layer changes into another layer's file, or nothing; "
-                "returns the lines written and any refusals.");
+                "returns the lines written and any refusals.",
+                true);
         }
     }
     return status;

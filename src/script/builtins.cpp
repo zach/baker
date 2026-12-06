@@ -93,6 +93,7 @@ Expected<Node> define(Args a, bool override) {
     f.doc = std::move(doc);
     f.file = a.command().file();
     f.line = a.command().line();
+    f.reset_cost();                          // a script function's calls count for themselves
     a.context().impl().retire(f.overloads);  // this very function may be running
     f.overloads.push_back(std::move(o));
     f.refresh();
@@ -439,6 +440,13 @@ void register_builtins(Context& ctx) {
         },
         "True if any argument is; stops at the first true one.");
     add(ctx, "not", [](bool v) { return !v; }, "Negation.");
+
+    // These take their arguments raw, or as a rest read through Args, and evaluate each at
+    // most once: cost_bound counts each argument once (FuncRef::evaluates_once).
+    Context::Impl& impl = ctx.impl();
+    for (const char* name : {"if", "set", "do", "func", "override", "+", "-", "*",
+                             "+=", "-=", "*=", "/=", "<", "<=", ">", ">=", "and", "or"})
+        if (Function* f = impl.find(Symbol(name))) f->evaluates_once = true;
 }
 
 }  // namespace baker

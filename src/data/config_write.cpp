@@ -43,8 +43,11 @@ int32_t line_at(std::string_view text, uint32_t offset) {
 // The paths a layer's tree holds values at, spelled as the merged tree spells them: a
 // child keyed by a record's alias or ID (`merged` given) takes the record's
 // key, so the write lands in the record wherever the target spells it.
+// A field `rules` name whole is one path, which the walk does not enter; `chain` holds
+// the tags from the root's child down to `a`'s own, kept only with `rules`.
 void collect_paths(const Array& a, size_t first, const Str& prefix, HashMap<Str, char>& seen,
-                   Vec<Leaf>& out, const Array* merged) {
+                   Vec<Leaf>& out, const Array* merged, const detail::WholeRules* rules,
+                   Vec<Symbol>& chain) {
     for (size_t i = first; i < a.size(); ++i) {
         if (!is_tagged(a[i])) continue;
         const Array& child = *a[i].try_array();
@@ -66,8 +69,16 @@ void collect_paths(const Array& a, size_t first, const Str& prefix, HashMap<Str,
         Str path = prefix;
         if (!path.empty()) path += '.';
         detail::append_path_name(path, name.str());
+        if (rules && rules->mentions(name) && detail::verb_of(child) == detail::Marker::None &&
+            rules->governs({chain.data(), chain.size()}, name)) {
+            if (seen.emplace(path, 0).second) out.push_back({path, &child, {}, 0, true, &a});
+            continue;
+        }
         if (has_values(child) && seen.emplace(path, 0).second) out.push_back({path, &child, {}});
-        if (!detail::composes(child)) collect_paths(child, 1, path, seen, out, record);  // operands
+        if (detail::composes(child)) continue;  // operands are not keys
+        if (rules) chain.push_back(name);
+        collect_paths(child, 1, path, seen, out, record, rules, chain);
+        if (rules) chain.pop_back();
     }
 }
 
@@ -178,21 +189,6 @@ Expected<Plan> plan_removal(const LayerState& layer, const Path& path,
 }  // namespace
 
 namespace config_internal {
-void leaf_values(const Array& a, Vec<Node>& out) {
-    if (detail::composes(a)) {
-        const Values v = a.values();
-        for (size_t i = 1; i < v.size(); ++i) out.push_back(v[i]);
-        return;
-    }
-    for (size_t i = 1; i < a.size(); ++i)
-        if (!is_tagged(a[i])) out.push_back(a[i]);
-}
-Vec<Node> leaf_values(const Array& a) {
-    Vec<Node> out;
-    leaf_values(a, out);
-    return out;
-}
-
 const Array* row_at(const Array& root, const Path& path, const Array* merged) {
     detail::Resolved r;
     const bool ok = detail::resolve_in_layer(root, last_is_index(path) ? parent_of(path) : path,
@@ -249,73 +245,6 @@ void row_warnings(const Array& row, std::string_view path, const Vec<Node>* belo
     }
 }
 
-// Each tag's first child only, as lookup sees it: found by the tag run's scan in a small
-// array, and by a set past kIndexed children, so a wide layer is linear.
-// How many children of `a` from `first` have `tag`, a row that composes left out.
-static uint32_t rows_tagged(const Array& a, size_t first, Symbol tag, bool marked) {
-    uint32_t n = 0;
-    for (size_t k = first; k < a.size(); ++k)
-        if (const Array* s = a[k].try_array();
-            s && (*s)[0].is(tag) && !(marked && detail::composes(*s)))
-            ++n;
-    return n;
-}
-
-static void collect_leaves(const Array& a, size_t first, const Str& prefix, Vec<Leaf>& out) {
-    constexpr size_t kIndexed = 32;
-    constexpr uint32_t kEmitted = 0x80000000U;
-    const bool indexed = a.size() > kIndexed;
-    const bool marked = a.has_marker();  // a verb or a pin below: one test for all children
-    // A long array that repeats no tag, the usual case, has each child as its key's first
-    // row: its tags sorted tell, which costs less than a hash of them. One that repeats gets
-    // its rows by tag, counted in one pass: the first of each is the leaf, and the rest fold
-    // into it. kEmitted marks a tag whose first row is out.
-    HashMap<Symbol, uint32_t> rows;
-    bool repeats = false;
-    if (indexed) {
-        Vec<const void*> ids;
-        ids.reserve(a.size());
-        for (size_t k = first; k < a.size(); ++k)
-            if (is_tagged(a[k])) ids.push_back((*a[k].try_array())[0].try_sym()->id());
-        std::sort(ids.begin(), ids.end());
-        repeats = std::adjacent_find(ids.begin(), ids.end()) != ids.end();
-    }
-    if (repeats)
-        for (size_t k = first; k < a.size(); ++k)
-            if (is_tagged(a[k])) {
-                const Array& s = *a[k].try_array();
-                rows[*s[0].try_sym()] += marked && detail::composes(s) ? 0 : 1;
-            }
-    for (size_t i = first; i < a.size(); ++i) {
-        if (!is_tagged(a[i])) continue;
-        const Array& child = *a[i].try_array();
-        const Symbol tag = *child[0].try_sym();
-        if (marked && tag.is_meta() && tag == detail::was_tag()) continue;  // the layer's own pin
-        // A key's later rows are leaves too when they compose: each applies, in order.
-        uint32_t* count = repeats ? &rows[tag] : nullptr;
-        const bool first_row = count     ? (*count & kEmitted) == 0
-                               : indexed ? true
-                                         : a.try_find(tag) == &child;
-        if (count) *count |= kEmitted;
-        const bool composes = marked && detail::composes(child);
-        if (!first_row && !composes) continue;
-        Str path = prefix;
-        if (!path.empty()) path += '.';
-        detail::append_path_name(path, tag.str());
-        if (has_values(child)) {
-            // Its later siblings of the same tag fold into it; tools only.
-            uint32_t folded = 0;
-            if constexpr (!kShipping)
-                if (!composes)
-                    folded = count     ? (*count & ~kEmitted) - 1
-                             : indexed ? 0
-                                       : rows_tagged(a, i, tag, marked) - 1;
-            out.push_back({path, &child, leaf_values(child), folded, &a});
-        }
-        if (!composes) collect_leaves(child, 1, path, out);  // operands are not keys
-    }
-}
-
 void declarations_of(const LoadSession& session, Symbol root, std::span<const Dep> files,
                      Vec<Declaration>& out) {
     auto mine = [&](Symbol file) {
@@ -341,12 +270,6 @@ void declarations_of(const LoadSession& session, Symbol root, std::span<const De
             }
             out.push_back({Symbol("#origin"), o.file, Node(Array::make_from(form)), o.file, 0});
         }
-}
-
-Vec<Leaf> leaves_of(const Array& root) {
-    Vec<Leaf> out;
-    collect_leaves(root, 0, "", out);
-    return out;
 }
 
 ReportTexts::ReportTexts(size_t count, size_t chars) noexcept
@@ -395,7 +318,7 @@ Node as_written(const Node& old, const Node& value) {
 // `read_file` gives the file as it is now; it must match what the layer was read from.
 Expected<Plan> Config::Impl::plan(const LayerState& layer, const Path& path, const Vec<Node>& given,
                                   bool insert, const LoadSession::Reader& read_file,
-                                  const Node* pin) const {
+                                  const Node* pin, bool whole) const {
     Vec<Node> values = given;  // a new row's: the pin follows its values
     if (pin) values.push_back(*pin);
     if (layer.path.empty())
@@ -509,7 +432,8 @@ Expected<Plan> Config::Impl::plan(const LayerState& layer, const Path& path, con
                                       cur->file(), cur->line()));
         if (last)
             for (size_t j = 1; j < cur->size(); ++j)
-                if (!is_tagged((*cur)[j])) targets.push_back(j);
+                if (!is_tagged((*cur)[j]) || (whole && !detail::tag_of((*cur)[j]).is_meta()))
+                    targets.push_back(j);
     }
 
     Vec<Edit> edits;
@@ -651,9 +575,10 @@ Expected<Plan> Config::Impl::plan(const LayerState& layer, const Path& path, con
 // write_back), and drops the scratch entry the file now holds.
 Expected<WriteReport> Config::Impl::write_into(Config& c, size_t li, const Path& path,
                                                const Vec<Node>& values, bool insert,
-                                               const Node* pin) {
+                                               const Node* pin, bool whole) {
+    if (auto e = inside_whole(path)) return Unexpected(std::move(*e));
     if (auto e = composed(path, li)) return Unexpected(*e);
-    auto p = plan(layers[li], path, values, insert, base.reader(), pin);
+    auto p = plan(layers[li], path, values, insert, base.reader(), pin, whole);
     if (!p) return Unexpected(std::move(p).error());
     const Ref<Array> target_before = layers[li].root;  // for the log's records
     ReloadRecord rec = begin(trigger_name("write_back"));
@@ -710,14 +635,15 @@ Expected<WriteReport> Config::write_back(const Path& path) {
     if constexpr (kShipping) return Unexpected(shipping("write-back"));
     if (!path.valid()) return Unexpected(detail::get_error(*root_, path, nullptr));
     Vec<Node> values;
-    if (!impl_->current(*this, path, values))
+    const bool whole = impl_->whole_at(path);  // written with its tagged children
+    if (!(whole ? impl_->current_whole(*this, path, values) : impl_->current(*this, path, values)))
         return Unexpected(detail::get_error(*root_, path, nullptr));
-    const auto at = impl_->supplier(path, impl_->layers.size());
+    const auto at = impl_->supplier(path, impl_->layers.size(), SIZE_MAX, whole);
     if (auto e = at ? std::nullopt : impl_->composed(path, 0)) return Unexpected(*e);
     if (!at)
         return Unexpected(refused(
             quoted(path) + " is not in any layer's file; use write_back_to to add it to one"));
-    return impl_->write_into(*this, *at, path, values, false);
+    return impl_->write_into(*this, *at, path, values, false, nullptr, whole);
 }
 
 Expected<WriteReport> Config::write_back_to(const Path& path, std::string_view layer, bool pin) {
@@ -725,23 +651,20 @@ Expected<WriteReport> Config::write_back_to(const Path& path, std::string_view l
     if (!path.valid()) return Unexpected(detail::get_error(*root_, path, nullptr));
     if (layer == "scratch") return Unexpected(refused("scratch is never written to disk"));
     Vec<Node> values;
-    if (!impl_->current(*this, path, values))
+    const bool whole = impl_->whole_at(path);  // written with its tagged children
+    if (!(whole ? impl_->current_whole(*this, path, values) : impl_->current(*this, path, values)))
         return Unexpected(detail::get_error(*root_, path, nullptr));
     const auto at = impl_->find_layer(layer);
     if (!at)
         return Unexpected(make_error(ErrorCode::NotFound, "no layer named '" + Str(layer) + "'"));
-    if (!pin) return impl_->write_into(*this, *at, path, values, true);
+    if (!pin) return impl_->write_into(*this, *at, path, values, true, nullptr, whole);
     // The stack's value below the layer, which the row is written against.
-    Ref<Array> below = Array::make(0);
-    for (size_t i = 0; i < *at; ++i)
-        if (impl_->layers[i].options.enabled)
-            below = detail::merge(*below, *impl_->layers[i].root, MergePolicy::Overwrite,
-                                  impl_->merge_scratch);
+    const Ref<Array> below = impl_->merged_below(*at);
     Vec<Node> was{Node(detail::was_tag())};
     Vec<Node> v;
     if (value_nodes(*below, path, v)) was.insert(was.end(), v.begin(), v.end());
     const Node node(Array::make_from(was));
-    return impl_->write_into(*this, *at, path, values, true, &node);
+    return impl_->write_into(*this, *at, path, values, true, &node, whole);
 }
 
 Expected<WriteReport> Config::promote(std::string_view from, std::string_view to) {
@@ -763,16 +686,24 @@ Expected<WriteReport> Config::promote(std::string_view from, std::string_view to
     Ref<Array> upto = Array::make(0);
     if (tree) {
         HashMap<Str, char> seen;
-        collect_paths(*tree, 0, "", seen, leaves, impl_->alias_root());
+        Vec<Symbol> chain;
+        // A whole field is written whole, as the source's merge leaves it.
         const size_t below = fi ? *fi : impl_->layers.size();
-        for (size_t i = 0; i < below; ++i)
-            if (impl_->layers[i].options.enabled)
-                upto = detail::merge(*upto, *impl_->layers[i].root, MergePolicy::Overwrite,
-                                     impl_->merge_scratch);
-        upto = detail::merge(*upto, *tree, MergePolicy::Overwrite, impl_->merge_scratch);
-        for (Leaf& leaf : leaves)
+        collect_paths(*tree, 0, "", seen, leaves, impl_->alias_root(),
+                      impl_->rules_below(impl_->layers.size()), chain);
+        upto = detail::merge_layer(*impl_->merged_below(below), *tree, impl_->rules_below(below),
+                                   impl_->merge_scratch);
+        for (Leaf& leaf : leaves) {
+            if (leaf.whole) {
+                if (const Array* at = row_at(*upto, Path(leaf.path)))
+                    whole_nodes(*at, leaf.values);
+                else
+                    whole_nodes(*leaf.holder, leaf.values);
+                continue;
+            }
             if (!value_nodes(*upto, Path(leaf.path), leaf.values))
                 leaf.values = leaf_values(*leaf.holder);
+        }
     }
 
     // Plan every entry against the target as each earlier one leaves it, in memory.
@@ -814,7 +745,7 @@ Expected<WriteReport> Config::promote(std::string_view from, std::string_view to
         // A removal deletes the key from the target: its array, with its line if alone there.
         auto p = detail::is_removal(*leaf.holder)
                      ? plan_removal(target, path, vread)
-                     : impl_->plan(target, path, leaf.values, true, vread);
+                     : impl_->plan(target, path, leaf.values, true, vread, nullptr, leaf.whole);
         if (!p) {
             refusals.push_back(std::move(p).error());
             continue;

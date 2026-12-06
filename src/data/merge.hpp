@@ -11,6 +11,7 @@
 namespace baker::detail {
 
 class Arena;
+struct WholeRules;
 
 // What a merge reuses from one call to the next: for each depth of the recursion, buffers
 // for the arrays it rebuilds and an index of a wide array's tags. Once warm,
@@ -24,8 +25,14 @@ public:
     // answers to it, which keeps its key. A stack with neither never pays the
     // scan: the owner sets it from what its reads counted.
     bool aliases = false;
+    // The merge rules in force below the layer being merged: a matched child they
+    // name whole is replaced, not merged into. Tested once per merge, which then runs the
+    // merge without rules as it was, for a stack with no (@whole); set only through
+    // merge_layer (whole.hpp).
+    const WholeRules* whole = nullptr;
 
 private:
+    friend struct WholeMerge;  // merge.cpp's merge under rules
     friend bool merge_into(Vec<Node>&, Vec<SourceSpan>*, size_t, const Array&, size_t, MergePolicy,
                            SourceMap*, MergeScratch&, Arena*);
     struct Level {
@@ -34,11 +41,15 @@ private:
         Vec<SourceSpan> spans;  // parallel to nodes, with a source map
         Vec<const void*> keys;  // the index: open addressing by symbol, power-of-two sized
         Vec<uint32_t> slots;    // where each key's array is in dst
+        Symbol tag;             // under merge rules: the tag of the child being merged into
     };
     Level& level(size_t depth);
     const Allocator& alloc_;
     Vec<Own<Level>> levels_{alloc_};  // owned one by one: a deeper level never moves one
     size_t depth_ = 0;
+    // Under merge rules, for a field name a rule mentions: the levels' tags, from the root's
+    // child down, which the rule's (@at ...) path is matched against.
+    Vec<Symbol> chain_{alloc_};
 };
 
 // Merges the nodes of `src` from `src_first` into `dst` from `dst_first` under `policy`

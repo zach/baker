@@ -37,6 +37,7 @@ are in the [cookbook](cookbook.md).
   - [Field metadata](#field-metadata)
   - [What a shape governs: `@at`](#what-a-shape-governs-at)
   - [Keyed children: `@keyed`](#keyed-children-keyed)
+  - [A field that is one value: `@whole`](#a-field-that-is-one-value-whole)
   - [A shape that governs nothing](#a-shape-that-governs-nothing)
   - [Keys of a table: `key_of`](#keys-of-a-table-key_of)
   - [Assets](#assets)
@@ -51,6 +52,7 @@ are in the [cookbook](cookbook.md).
   - [Functions](#functions)
   - [Objects and classes](#objects-and-classes)
   - [Tasks](#tasks)
+  - [Steps](#steps)
   - [Checking before running](#checking-before-running)
 - [Errors](#errors)
   - [Fatal errors](#fatal-errors)
@@ -408,7 +410,9 @@ Two trees merge by tag, which is how a Config stacks layers and how `#merge` wor
 each tagged array of the upper tree, the array with the same tag below is merged into
 recursively; everything else (the values) replaces what was below. So
 `(width 3)` over `(width 2 (@range 0 10))` gives `(width 3 (@range 0 10))`: a layer changes
-a value without restating its metadata. A tag the lower tree lacks is added.
+a value without restating its metadata. A tag the lower tree lacks is added. A field a shape
+marks `(@whole)` is replaced instead
+([A field that is one value](#a-field-that-is-one-value-whole)).
 
 ### A list of records that repeats a tag
 
@@ -610,7 +614,8 @@ widen it.
 ### Field metadata
 
 A field takes the metadata `@range`, `@step`, `@kind`, `@desc`, `@note` (as a tweak's),
-`@optional`, `@renamed_from` ([Renamed fields](#renamed-fields-renamed_from)), and, for a
+`@optional`, `@renamed_from` ([Renamed fields](#renamed-fields-renamed_from)), `@whole`
+([A field that is one value](#a-field-that-is-one-value-whole)), and, for a
 shape that generates a C++ view ([Views and tables](#views-and-tables), below), `@view`,
 `@cxx` and `@cxx_name`. A field without `@optional` is required. A word without the `@` after
 a field's type, or a `@` word the grammar lacks, is an error. A shape may describe itself with
@@ -641,6 +646,68 @@ parent, and it governs every child there, whatever its tag:
 Keyed data is what layers merge by name: a layer above can retune `heavy` alone. Data
 written `(boss (name dragon) ...)` is governed by name, but repeated tags do not merge
 one by one.
+
+### A field that is one value: `@whole`
+
+A layer merges a tagged list by tag, which is right for records and wrong for an expression
+written as data. Below `(when (all lit (not wet)))`, a layer writing `(when (any key))` would
+leave `(when (all lit (not wet)) (any key))`, both conditions. Mark the field `(@whole)` and
+a layer that writes it replaces it, nested lists and all:
+
+```dta
+#shape (reward_item (item symbol) (count int))
+#shape (trigger (@at quests * triggers) (@keyed)
+   (when any (@whole))
+   (reward (list reward_item) (@whole)))
+(quests (q1 (triggers (t1 (when (all lit (not wet)))
+                          (reward (reward_item (item gold) (count 5)))))))
+```
+
+A layer above that writes `(when (any key))` for `t1` gives `(when (any key))`, and one that
+restates the rewards in a new order reads in that order, where a list of records that
+repeats a tag would fold into its first record
+([A list of records that repeats a tag](#a-list-of-records-that-repeats-a-tag)).
+
+- **Any type.** `(@whole)` takes no values and goes on any field: an `any` expression, a
+  typed list of records, checked element by element, or a plain value.
+- **Which layers it governs.** A declaration governs the merges of the layers above the one
+  that declares it, and scratch; never its own layer's or those below. A layer cannot change
+  how the layers below it merged, and a layer that declares the field and writes it in the
+  same file adds it whole, as any key new to the stack is. Only enabled layers declare: a
+  layer that is disabled, by `set_layer_enabled` or its `(when ...)` condition, takes its
+  `(@whole)` out of the merge until it is enabled again.
+- **What still merges.** The field's metadata merges key by key, so `(@desc ...)` below
+  stays unless the layer gives its own. `(when #remove)` removes the field, and `#append`
+  and `#drop` change its top-level children, as for any list: `(reward #append (reward_item
+  (item gem) (count 1)))` adds a record. A verb deeper inside a whole field resolves against
+  nothing, as in a key new to the stack.
+- **Where.** The merge finds a whole field where its shape governs: by the shape's tag, its
+  `(@at ...)` path or its `(@keyed)` place, and wherever the shape is another field's type.
+  With `#shape (rule (@at rules) (@keyed) (when condition) (alts (list condition)))`, a
+  whole field of `condition` is whole at `rules.R.when` and in each record of
+  `rules.R.alts`. A shape that holds itself, `(condition (inner condition))`, is followed one
+  level: its whole fields are whole at `when`, not at `when.inner`. Mark the outer field
+  `(@whole)` instead when the whole expression is one value.
+- **Packs.** A softer pack may not add `(@whole)` to a harder pack's field: that is a
+  warning, and the harder declaration stands. A field declared again without `(@whole)`
+  stays whole.
+- **Views.** A whole field of a viewed shape must be `(@view no)`.
+- A field undeclared, or declared without `(@whole)`, merges by tag as before. Script in
+  braces, `{...}`, is one value already.
+
+The tools treat a whole field as one value too:
+
+- **Rows.** `layer_effect`, `diff`, `explain`, a layer's check and `promote` give it as one
+  row, whose values are its children, one node each, tagged or not; its metadata are rows of
+  their own. A check warns of no list folding inside one.
+- **Edits.** `config.set` and write-back set a whole field whole; a path inside one is
+  refused, naming the field: "'rule/cond/all' is inside 'cond', which is one value
+  ((@whole)): set 'cond' whole". `promote` writes it whole.
+- **Checks.** The shape check checks the field by its type and does not walk into it: an
+  operator inside an expression is not checked against a shape of the same tag, and a
+  shape's `(@rule ...)` does not read it.
+- **IDs.** The kit's `format --baker-mint-ids TABLE` refuses a table inside a whole field:
+  its children are its value, not records.
 
 ### A shape that governs nothing
 
@@ -789,7 +856,7 @@ layout is written once, in the data, and the code never restates it:
   `(@id ...)` in the shape's table, for looking a row up by its ID. A table without it
   carries no IDs.
 - **`(@view no)`** on a field keeps it out of the struct; the game reads it from the tree as
-  before. An `any` field must be marked so.
+  before. An `any` field, and a `(@whole)` field, must be marked so.
 - **`(@cxx T)`** picks a member's C++ type for an `int` (`int8` to `uint64`) or a `float`
   (`float`, `double`).
 - **`(@cxx_name N)`** names a member or the struct when the data's name is not a C++ name.
@@ -950,6 +1017,49 @@ class, as the layers' `#autorun` commands are, bottom to top.
 {extend villager (gossip ($obj) ...)}                     ; packs/task/gossip.dta
 ```
 
+#### Declaring the messages a class handles: `@handles`
+
+In event-driven gameplay written as data, a handler for a message nobody sends, or a
+misspelled one, does nothing and says nothing. A class can say what it listens to, and
+`check` then holds its handlers to that:
+
+```dta
+{class Turret
+   (@handles damage repair power_lost)
+   (damage ($points) {set [hp] {- [hp] $points}})
+   (repair ($amount) {set [hp] {+ [hp] $amount}})
+   (power_lost () {set [online] 0})}
+{extend Turret (@handles overheat) (overheat () {set [online] 0})}
+```
+
+`(@handles name...)` is metadata, never a handler, and evaluation never reads it: sending a
+message costs the same with it or without. A class declares if any of its `{class}` or
+`{extend}` forms does, and its declared set is the union; `{class T ...}` again replaces it
+with the handlers. For a bound C++ type, each typed message it binds with `on<M>` counts as
+declared: binding the handler is the declaration. So do the declarations of the types it
+derives from. Any other `@` array in a class (a `(@note ...)`) is skipped.
+
+`check` then warns at a handler its class does not declare. Had line 3 been written
+`(damge ($points) ...)`:
+
+```
+warning: baker: Turret handles 'damge', which its (@handles ...) does not list  (turret.dta:3)
+```
+
+`check` also warns at a declared message that nothing sends, at its `(@handles ...)`: no
+script command sends it, and C++ does not say it does. C++ says so by registering the message
+type (`ctx.add_message<M>()`, or binding a typed handler), a type's `Binder<T>::sends`, or the
+host's `ctx.sends("name")` ([who sends](cookbook.md#events-in-data-who-handles-and-who-sends)):
+
+```
+warning: baker: Turret declares it handles 'overheat', which nothing sends: no script sends it, no C++ message type is named so, and no type declares it sends it  (turret.dta:6)
+```
+
+Both are warnings, not errors: a handler too many is not a broken program. A class with no
+`(@handles ...)` behaves as before and gets neither, so a project can declare one class at a
+time. `check` holds the handlers written in the trees it is given to the declarations in
+those trees and in the classes the Context already has.
+
 A command sent to a destroyed object is a clean error: Contexts refer to objects by salted
 handles, never pointers.
 
@@ -968,6 +1078,72 @@ made inside `{do (($n 5)) ...}` still sees `$n` after the `do` has returned. Eac
 a handle for `{scheduler cancel $h}`. A task made in a handler ends when its `$this` object
 is removed. The host owns time: `ctx.scheduler().tick(dt)`, once a frame, in its own
 units. C++ tasks are coroutines on the same scheduler (`co_await baker::delay(t)`).
+
+### Steps
+
+A host can bound how much work a script does (a mod's, a live overlay's, a console
+command's) with a budget of steps. A step is a call: of a function, native or script, of a
+built-in such as `if`, `set` or `+`, of a script handler, or a message sent from script.
+Reading a variable, a property or a literal is not a step: each is bounded by the command
+that holds it. Script has no loop that is not a call, so a runaway recursion spends steps
+like any other. The count is exact and the same on every run and every platform, in
+development and shipping builds alike.
+
+```dta
+{+ {* 2 $x} 1}        ; 2 steps: + and *
+{if {< $hp 0} {die}}  ; 2 or 3: if, <, and die when it runs
+```
+
+A native function costs one step a call unless it declares more. One that does the work of
+many calls (a path search, a sort) declares what it costs, and one whose work grows with its
+data charges for it as it goes, so a budget bounds natives as it bounds script:
+
+```cpp
+ctx.func("path_find", &path_find)->cost(40);  // 40 steps a call, plus its arguments'
+// In a native that walks a list: one step an entry, or a Limit error to return.
+if (auto spent = args.spend(entries.size()); !spent) return baker::Unexpected(spent.error());
+```
+
+When the budget runs out, the call that ran out fails with a `Limit` error naming the
+budget, located there, with the script stack:
+
+```
+baker: the step budget of 500 ran out  (mod.dta:7)
+  in {fib}  (mod.dta:7)
+```
+
+The same units bound script before it runs. `baker::cost_bound(ctx, command)` reads a
+command against what the Context defines, evaluating nothing, and returns the most steps it
+can spend: a call costs its function's cost plus its arguments, an `if` its condition and the
+larger branch, a script function its body (each body bounded once), and a message one step
+and the largest handler it can reach. A recursion, a name nothing defines, or a native that
+declares no bound makes the result unbounded, with the reason and where:
+
+```dta
+{func area ($w $h) {* $w $h}}
+{+ {area 2 3} 1}      ; bound 3: +, area, *
+{func fib ($n) {if {< $n 2} $n {+ {fib {- $n 1}} {fib {- $n 2}}}}}
+{fib 20}              ; unbounded: 'fib' calls itself
+```
+
+A task's body is not counted: it runs later, on its own steps. The bound holds for the
+definitions as they stand, so take it again after loading more script.
+
+An evaluation the host runs atomically (`ctx.eval(node, {.atomic = true})`) is all or
+nothing: when it fails, by running out of steps or with any other error, its changes are
+undone, newest first. Stores to variables come back, except those of a call's own
+parameters and `{do}` bindings, which end with the call anyway; so do parameters set on
+objects, objects `{new}` made (removed) and objects `{delete}` asked for (kept), functions
+and classes defined or extended, and tasks spawned (cancelled). A task the evaluation
+cancels is cancelled when it succeeds. A native that changes Baker-owned state undoes its
+own change with `Args::on_rollback`; what a native does to the host's own state is the
+host's. Atomic evaluations nest: an inner one that fails undoes only its own changes.
+
+```dta
+{set $gold 10}
+; run atomically: $gold is 10 again, and no Chest is left behind
+{do {set $gold 0} {new Chest loot} {give_item}}   ; give_item fails
+```
 
 ### Checking before running
 

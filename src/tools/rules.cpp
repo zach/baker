@@ -73,6 +73,8 @@ Expected<Node> data_sum(Args a) {
     const Array* table = checked->try_get(Path(path->view()));
     if (!table)
         return Unexpected(a.error("the checked tree has no '" + *path + "'", ErrorCode::NotFound));
+    if (auto spent = a.spend(table->values().size()); !spent)
+        return Unexpected(std::move(spent).error());
     int64_t whole = 0;
     double sum = 0;
     bool ints = true;
@@ -109,8 +111,9 @@ void mentioned(const Node& n, Vec<Symbol>& out) {
 
 void declare_rule_functions(Context& ctx) {
     if (ctx.has_func("data")) return;
-    (void)ctx.func("data", &data);
-    (void)ctx.func("data.sum", &data_sum);
+    if (auto r = ctx.func("data", &data)) r->evaluates_once();
+    // A step per record it sums (Args::spend), which only the data can say.
+    if (auto r = ctx.func("data.sum", &data_sum)) r->cost_unbounded();
 }
 
 void check_rules(const Array& tree, const shape::Set& shapes, Context& ctx, shape::Report& report) {

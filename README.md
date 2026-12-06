@@ -94,7 +94,7 @@ restarted.
 
 ```cmake
 include(FetchContent)
-FetchContent_Declare(baker GIT_REPOSITORY https://github.com/zach/baker.git GIT_TAG v0.9.0)
+FetchContent_Declare(baker GIT_REPOSITORY https://github.com/zach/baker.git GIT_TAG v0.10.0)
 FetchContent_MakeAvailable(baker)
 target_link_libraries(game PRIVATE baker::baker)
 ```
@@ -120,6 +120,9 @@ save, see it.
 - **Shapes.** `#shape (boss_phase (enter_at float (@range 0 1)) ...)` declares what data
   should look like; a Config validator reports violations at load, located.
   [Language guide](docs/language.md#shapes).
+- **Whole fields.** `(when any (@whole))` in a shape makes an expression or list written as
+  data one value: a layer that writes it replaces it instead of merging by tag.
+  [Language guide](docs/language.md#a-field-that-is-one-value-whole).
 - **Record identity and renames.** `(@id ...)` gives a record an ID that survives a rename;
   `(@aka old)` keeps an old key answering in overlays; `rename` moves a key and everything
   that names it; `(asset KIND)` fields are checked against the files on disk.
@@ -147,6 +150,14 @@ save, see it.
 - **Objects and messages.** `Object<T>` makes a C++ type callable from script, with
   methods, properties, and script handlers attached by `{class}`; typed messages go C++ to
   C++ without building a node. [`examples/objects`](examples/objects).
+- **Events in data.** A class declares what it handles, `(@handles damage repair)`, and C++
+  registers what it sends; `check` warns at a handler nothing sends, and the kit's
+  `messages NAME` shows both sides.
+  [Cookbook](docs/cookbook.md#events-in-data-who-handles-and-who-sends).
+- **Budgets and bounds.** A step budget for one evaluation,
+  `ctx.eval(node, {.steps = 5'000})`; declared native costs; `cost_bound` before running;
+  and atomic evaluation that undoes a failed command.
+  [Cookbook](docs/cookbook.md#budgets-for-script-you-did-not-write).
 - **Tasks.** C++20 coroutines (`co_await delay(t)`) whose frames come from a pool, and
   script tasks (`delay_task`, `interp_task`, `thread_task`); the host calls `tick(dt)`.
   [`examples/tasks`](examples/tasks).

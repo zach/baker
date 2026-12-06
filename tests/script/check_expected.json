@@ -1,5 +1,5 @@
 {
-  "schema": "baker.check/1.5",
+  "schema": "baker.check/1.7",
   "passed": false,
   "errors": [
     {"code": "type", "file": "game.dta", "line": 5, "column": 0, "path": "", "message": "'+' takes at least 2 arguments, given 1"}
@@ -10,6 +10,10 @@
   "demand": [
     {"name": "spawn", "on": "", "stub": false, "sites": [{"file": "game.dta", "line": 4}, {"file": "level.dta", "line": 1}]}
   ],
+  "sends": [
+    {"name": "taunt", "sites": [{"file": "level.dta", "line": 3, "by": ""}]}
+  ],
+  "costs": [],
   "repeats": [
     {"form": "(phase (say \"Get \\qready\\q\") (hp 30) (wait 2))", "nodes": 10, "sites": [{"file": "game.dta", "line": 6}, {"file": "level.dta", "line": 2}, {"file": "task.dta", "line": 3}]}
   ],

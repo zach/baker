@@ -1,5 +1,5 @@
 // eval_request: one line of a tool's request, one line of JSON in reply: the schema
-// baker.reply/1.2, which docs/reply-json.md describes.
+// baker.reply/1.3, which docs/reply-json.md describes.
 
 #include <baker/parse.hpp>
 #include <baker/script.hpp>
@@ -7,6 +7,7 @@
 
 #include "common/containers.hpp"
 #include "data/text.hpp"
+#include "internal.hpp"
 
 #include <cmath>
 
@@ -127,8 +128,9 @@ bool is_request(const Array& tree) {
 
 }  // namespace
 
-void eval_request(Context& ctx, std::string_view line, TextSink reply) {
-    Str out = R"({"schema":"baker.reply/1.2","id":)";
+void eval_request(Context& ctx, std::string_view line, TextSink reply, const EvalLimits& limits) {
+    Str out = R"({"schema":"baker.reply/1.3","id":)";
+    StepLimit limit(ctx.impl(), limits.steps);
     LoadSession session;
     session.allocator = &ctx.allocator();  // the tree is the Context's, as eval(text) builds it
     auto tree = read_string(line, "<console>", session);
@@ -139,10 +141,11 @@ void eval_request(Context& ctx, std::string_view line, TextSink reply) {
     } else if (is_request(**tree)) {
         const Array& r = *(**tree)[0].array();
         json_value(out, r[0]);
-        result = ctx.eval(r[1]);
+        result = limits.atomic ? ctx.eval(r[1], {.atomic = true}) : ctx.eval(r[1]);
     } else {
         out += "null";
-        result = ctx.run((*tree)->nodes());
+        result =
+            limits.atomic ? ctx.run((*tree)->nodes(), {.atomic = true}) : ctx.run((*tree)->nodes());
     }
     if (result) {
         out += R"(,"ok":true,"text":)";
@@ -153,6 +156,9 @@ void eval_request(Context& ctx, std::string_view line, TextSink reply) {
         out += R"(,"ok":false,"error":)";
         json_error(out, result.error());
     }
+    // What it spent; null where steps are not counted (BAKER_STEP_BUDGET off).
+    out += ",\"steps\":";
+    out += kStepBudget ? detail::decimal(static_cast<int64_t>(limit.spent())) : Str("null");
     out += "}\n";
     reply(out);
 }

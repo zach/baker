@@ -166,3 +166,17 @@ TEST_CASE("without the game, check() reports a rule's game functions as demand")
     for (const CheckReport::Demand& d : report.demand) wanted.emplace_back(d.name.str());
     CHECK(wanted == std::vector<std::string>{"power_of"});  // `data` is known
 }
+
+TEST_CASE("a shape's rules do not read what a whole field holds") {
+    Context ctx;
+    // `all` is a shape by its tag, with a rule; inside the expression, it is an operator.
+    const char* const shapes = "#shape (all (x int) (@rule \"x is small\" {< $x 3}))\n";
+    const shape::Report open =
+        ruled(ctx, std::string(shapes) + "#shape (rule (cond any))\n(rule (cond (all (x 9))))\n");
+    CHECK_FALSE(open.ok());
+    const shape::Report whole = ruled(
+        ctx, std::string(shapes) +
+                 "#shape (rule (cond any (@whole)))\n(rule (cond (all (x 9))))\n(all (x 9))\n");
+    REQUIRE(whole.errors.size() == 1);  // the (all ...) outside the expression only
+    CHECK(whole.errors[0].line() == 4);
+}

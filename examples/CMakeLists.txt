@@ -115,7 +115,7 @@ if(BAKER_BUILD_SCRIPT)
     add_executable(baker_example_host host/main.cpp)
     target_link_libraries(baker_example_host PRIVATE baker::host)
     if(BAKER_BUILD_TESTS)
-      baker_example_test(baker_example_host_check baker_example_host "^{${nl}  \"schema\": \"baker[.]check/1[.]5\",${nl}  \"passed\": true"
+      baker_example_test(baker_example_host_check baker_example_host "^{${nl}  \"schema\": \"baker[.]check/1[.]7\",${nl}  \"passed\": true"
         check --baker-project ${CMAKE_CURRENT_SOURCE_DIR}/host)
       baker_example_test(baker_example_host_play baker_example_host
         "^player speed 4[.]5, 3 spawned${nl}$"
@@ -128,7 +128,7 @@ if(BAKER_BUILD_SCRIPT)
     baker_example_test(baker_example_objects baker_example_objects "dash 3[}] +=> 3[.]0${nl}.*=> 100${nl}grunt[.]handle[(]HitMsg[{]20[}][)] +=> 80${nl}.*hit 5[}] +=> 75${nl}.*=> Boss${nl}boss[.]handle[(]HitMsg[{]50[}][)] +=> 499${nl}.*hit 50[}] +=> 25${nl}.*=> \"Over here!\"${nl}.*was removed [(]a stale handle[)]")
     baker_example_test(baker_example_tasks baker_example_tasks "t=1  door: unlocking${nl}.*t=2  one unit later.*t=3  door: open.*t=3  guard: walking in.*t=4  fade done.*t=4  guard: closing the door${nl}t=5  door: someone closed it${nl}tasks left: 0")
     if(TARGET baker_example_remote_console AND NOT BAKER_SHIPPING)  # shipping: no console
-      baker_example_test(baker_example_remote_console baker_example_remote_console "^> [{]set [$]speed [{][*] 2 4[.]5[}][}]${nl}=> 9[.]0${nl}${nl}> [{]boost 3[}]${nl}=> 27[.]0${nl}${nl}> [{]boost[}]${nl}baker: .boost. takes 1 argument, given 0  [(]<console>:1[)]${nl}  in [{]boost[}].*> [(]4 [{]boost 1[}][)]${nl}[{]\"schema\":\"baker[.]reply/1[.]2\",\"id\":4,\"ok\":true,\"text\":\"27[.]0\",\"value\":27[.]0[}]"
+      baker_example_test(baker_example_remote_console baker_example_remote_console "^> [{]set [$]speed [{][*] 2 4[.]5[}][}]${nl}=> 9[.]0${nl}${nl}> [{]boost 3[}]${nl}=> 27[.]0${nl}${nl}> [{]boost[}]${nl}baker: .boost. takes 1 argument, given 0  [(]<console>:1[)]${nl}  in [{]boost[}].*> [(]4 [{]boost 1[}][)]${nl}[{]\"schema\":\"baker[.]reply/1[.]3\",\"id\":4,\"ok\":true,\"text\":\"27[.]0\",\"value\":27[.]0,\"steps\":(1|null)[}]"
         --test)
     endif()
   endif()

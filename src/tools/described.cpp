@@ -33,9 +33,14 @@ Expected<void> declare_type(Context& ctx, Symbol name, std::span<const Symbol> b
     }
     detail::TypeRecord* type = detail::new_type_record(name.str());
     for (const detail::TypeRecord* b : found) detail::inherit(*type, *b);
-    for (size_t i = 0; i < methods.size(); ++i)
+    for (size_t i = 0; i < methods.size(); ++i) {
+        detail::MethodEntry* m = nullptr;
         for (detail::Overload& o : built[i])
-            (void)detail::add_method(*type, methods[i].name, std::move(o));
+            m = detail::add_method(*type, methods[i].name, std::move(o));
+        // The text is the caller's: kept as a symbol's, which lives as long as the process.
+        if (m && !methods[i].message.empty())
+            detail::set_method_message(*m, Symbol(methods[i].message).str());
+    }
     type->sort();
     impl.declared_types.push_back(type);
     detail::ToolsAccess::add_type(ctx, *type);

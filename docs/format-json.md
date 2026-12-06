@@ -38,9 +38,9 @@ file as it is. Otherwise the text they apply to is not in the document: run `for
 `--baker-json` to write the rewrites and the layout together.
 
 `--baker-json` alone exits 0 when files would change, 1 when a file does not parse, and 2 when
-it could not run (a file it cannot read, a `--baker-mint-ids` table no layer has, or a stack
-that does not load when no file is named). With `--baker-check` as well, it also exits 1 when
-a file would change.
+it could not run (a file it cannot read, a `--baker-mint-ids` table no layer has or one inside
+a whole field, or a stack that does not load when no file is named). With `--baker-check` as
+well, it also exits 1 when a file would change.
 
 ## Stability
 

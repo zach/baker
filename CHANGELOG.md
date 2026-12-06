@@ -3,6 +3,108 @@
 Baker's releases, newest first. Versions follow [semantic versioning](https://semver.org);
 before 1.0.0, a minor version may change the API.
 
+## 0.10.0 - 2026-12-06
+
+This release is for script and data you did not write: a step budget for one evaluation,
+declared costs for native functions, a bound on a command's cost before it runs, and an
+evaluation that undoes what it changed when it fails. Classes can declare the messages they
+handle and C++ its senders, so `check` finds a handler nothing sends; a shape can make a
+field one value, so a layer that writes an expression replaces it rather than merging into
+it. It also states what several Configs on several threads share. A tool that reads Baker's
+JSON must accept the new schema versions, and a program that keeps two live Configs on one
+tweak registry must give each its own (see **Breaking**).
+
+- **Breaking: a tweak registry belongs to one live Config.** A second Config made on a
+  registry another live Config holds binds no tweaks: `tweak_registry()` is null,
+  `tweaks_refused()` is true, and its warning handler is told why as soon as one is set
+  (`Config::registry_refusal()`). Before, it silently took the tweaks over from the first
+  Config, and on two threads raced with it. `ConfigOptions::tweaks` still defaults to
+  `TweakRegistry::global()`, so a game with one Config is unchanged; a program with several
+  gives each its own `TweakRegistry`, or `nullptr` for none. A registry a Config released
+  when it was destroyed binds the next one made on it.
+- **Breaking: `Raw<Var>`'s constructor takes the Context,** `Raw(Context&, Node* cell,
+  Symbol name)`, so a store through it can be undone by an atomic evaluation. Only code that
+  builds a `Raw<Var>` itself is affected; a native that takes one as a parameter is not.
+- **Breaking: every NaN prints as `nan`.** `std::to_chars` writes a NaN's sign, and
+  `0.0 / 0.0` has it set on x86 and clear on ARM, so `{/ 0.0 0.0}` printed `-nan` on one and
+  `nan` on the other. Text, check reports and replies now say `nan` on every platform, as the
+  digest already counted every NaN as one value.
+- **Breaking: new schema versions.** Each adds fields only, but a tool that compares the
+  `schema` string exactly must accept the new one:
+  - `baker.check/1.7`: `sends` (1.6), each message the trees send with its sites, and
+    `costs` (1.7), each script function's bound under `CheckOptions::costs`.
+  - `baker.reference/1.8`: types' and script classes' `handles`, types' `sends` and the
+    top-level `messages` registry (1.7); a function's `cost` and `evaluates_once` (1.8).
+  - `baker.shapes/1.9`: `whole` on each field.
+  - `baker.reply/1.3`: `steps`, what the request spent.
+- **Breaking: `shape::Field` gains `whole`,** after `view`. Only code that initializes a
+  `Field` by position is affected.
+- **New: a step budget for one evaluation.** `ctx.eval(node, {.steps = 5'000})`,
+  `ctx.run(nodes, limits)` and `eval_request(ctx, line, sink, limits)` take an `EvalLimits`.
+  The evaluation runs on the smaller of its budget and the Context's, and what it spends
+  comes off both, so a per-frame budget still bounds every mod together. When its own
+  budget runs out the call fails without asking the step hook, and the Context keeps the
+  rest of its count for the next command. `ctx.eval(node)` and `ctx.run(nodes)` are
+  unchanged. The error names the budget: "the step budget of 5000 ran out".
+- **New: declared costs for native functions.** `ctx.func("path_find", f)->cost(40)` makes
+  a call spend 40 steps in place of one; `args.spend(n)` charges a native's own work as it
+  goes, failing with the same `Limit` error when the budget cannot cover it.
+  `cost_unbounded()` and `evaluates_once()` tell the static bound (below) about a native
+  that calls back into script, or one that takes its arguments raw and evaluates each at
+  most once. Baker's own built-ins declare theirs.
+- **New: a bound before running.** `baker::cost_bound(ctx, command)`, or
+  `cost_bound(ctx, function)`, reads script against what the Context defines and evaluates
+  nothing. It returns the most steps any run can spend, in the run-time count's units, or
+  that no bound exists and why, located: "'fib' calls itself", a name nothing defines, a
+  native that declares no bound. Pass a mod's own trees to bound its functions over the
+  Context's. `CheckOptions::costs` has `check` list each script function's bound.
+- **New: atomic evaluation.** `{.atomic = true}` undoes, when the evaluation fails for any
+  reason, what its script changed, newest first: variables it stored, parameters set on
+  objects, objects it made with `{new}` (removed) and asked `{delete}` for (kept), functions
+  and classes it defined or extended, and tasks it spawned; a task it cancels is cancelled
+  only if it succeeds. What a native does to the game's own state, a typed property's
+  setter included, is the game's to undo; a native that changes Baker-owned state registers
+  its own undo with `args.on_rollback(fn, user)`, called with `true` on failure and `false`
+  once the evaluation has succeeded. The console's `config.set` registers one. A warm
+  atomic evaluation that succeeds allocates nothing; without `atomic` nothing is recorded.
+- **New: classes declare the messages they handle.** `(@handles damage repair)` in a
+  `{class}` or `{extend}` is a declaration that dispatch never reads, so a message costs the
+  same with it or without. `check` warns at a handler its class does not list, and at a
+  declared message nothing sends. A class without `(@handles ...)` gets neither warning.
+- **New: C++ declares what it sends.** `ctx.add_message<M>(doc)` registers a message type,
+  as binding a typed handler with `on<M>` already does; `Binder<T>::sends<M>()` and
+  `sends("name")` say which types send what; `ctx.sends("name")` covers a name the host
+  sends untyped. Registration costs dispatch nothing. The reference lists the registry, with
+  what handles each message, and check's report lists the script sites that send each one.
+  A tool checking from the game's reference declares them with `ctx.sends(name)` and
+  `MethodDescription::message`.
+- **New: the kit's `messages NAME [--baker-json]`** says what handles one message and what
+  sends it, from C++ and from script, as text or `baker.message/1`.
+  `tools::message_report` and `tools::write_message_json` give an editor the same.
+- **New: whole fields.** `(@whole)` on a shape's field, of any type, makes it one value to
+  the layers: `(when (any key))` over `(when (all lit (not wet)))` reads `(when (any key))`,
+  where a merge by tag kept both. A declaration governs the enabled layers above the one
+  that declares it, and scratch; the field's metadata still merges, and `#remove`, `#append`
+  and `#drop` work on it. It applies wherever its shape governs, including through other
+  fields' types and lists of them. The layer tools give a whole field as one row;
+  `config.set` and write-back set it whole and refuse a path inside it, and `promote`
+  writes it whole; the shape check and rules do not walk into it; and
+  `format --baker-mint-ids` refuses a table inside one. A stack with no `(@whole)` merges
+  as before, at the cost of one test a merge.
+- **Changed: steps are charged after the lookup.** A command whose head names nothing now
+  fails without spending a step. `data.sum` in a shape rule spends a step per record it
+  sums.
+- **Changed: a `{class}` or `{extend}` skips every `@` array.** `(@note ...)` in a class is
+  metadata; it was read as a handler named `@note`.
+- **Changed: the step budget's error names the number that ran out,** the Context's budget
+  with every grant the hook made, or the evaluation's own, in place of "the step budget ran
+  out (Context::set_step_budget)".
+- **Fixed.**
+  - On Windows, two consoles started on two threads could race to start Winsock; each
+    console now starts and stops it itself.
+  - The kit's `reference --json` wrote the global registry's tweaks, not those of the
+    Config it loaded, and wrote them for a Config with no registry.
+
 ## 0.9.0 - 2026-11-10
 
 This release adds a change log with undo and redo, and lets a reload read and parse off the

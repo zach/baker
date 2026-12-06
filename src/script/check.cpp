@@ -7,6 +7,7 @@
 #include "common/containers.hpp"
 #include "data/config_impl.hpp"
 #include "internal.hpp"
+#include "tools/access.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -33,18 +34,39 @@ struct Checker {
         Vec<CheckReport::Site> sites;
         Symbol on;
     };
+    struct SendBuild {
+        Symbol name;
+        Vec<CheckReport::SendSite> sites;
+    };
     struct Build {
         Vec<Error> errors;
         Vec<DemandBuild> demand;
         Vec<Error> warnings;
+        Vec<SendBuild> sends;
     };
 
     Context::Impl& impl;
     Build& report;
     const LoadSession* packs;
     HashMap<Symbol, Defined> defined;
-    HashMap<Symbol, Vec<Symbol>> classes;  // {class} in the tree: handlers
-    HashMap<Symbol, Symbol> objects;       // {new Class name} in the tree
+    // A {class} or {extend} in the trees: its handlers, and its (@handles ...) names.
+    struct ClassInfo {
+        Vec<Symbol> handlers;
+        Vec<Symbol> handles;
+        bool declares = false;
+    };
+    // A handler written in the trees, for the first (@handles ...) finding, or a name a
+    // (@handles ...) form lists, for the second: in written order.
+    struct HandlerSite {
+        Symbol cls;
+        Symbol name;
+        const Array* at;
+    };
+    HashMap<Symbol, ClassInfo> classes;
+    Vec<HandlerSite> handler_sites;
+    Vec<HandlerSite> declared_sites;
+    HashMap<Symbol, size_t> send_index;
+    HashMap<Symbol, Symbol> objects;  // {new Class name} in the tree
     HashMap<Str, size_t> demand_index;
     Vec<std::pair<Symbol, Symbol>> warned;  // (pack, function)
 
@@ -66,10 +88,24 @@ struct Checker {
                 if (const Array* c = n.array()) collect(*c, n.type() == Type::Command);
         if (!is_command || a.size() < 2) return;
         if ((a[0].is("class") || a[0].is("extend")) && a[1].try_sym()) {
-            auto& handlers = classes[*a[1].try_sym()];
-            for (size_t i = 2; i < a.size(); ++i)
-                if (const Array* h = a[i].try_array(); h && !h->empty() && (*h)[0].try_sym())
-                    handlers.push_back(*(*h)[0].try_sym());
+            const Symbol cls = *a[1].try_sym();
+            ClassInfo& info = classes[cls];
+            for (size_t i = 2; i < a.size(); ++i) {
+                const Array* h = a[i].try_array();
+                if (!h || h->empty() || !(*h)[0].try_sym()) continue;
+                if (h->tag().is_meta()) {  // metadata, as read_handlers reads it
+                    if (h->tag() != Symbol("@handles")) continue;
+                    info.declares = true;
+                    for (size_t k = 1; k < h->size(); ++k)
+                        if (const auto n = (*h)[k].try_sym()) {
+                            info.handles.push_back(*n);
+                            declared_sites.push_back({cls, *n, h});
+                        }
+                    continue;
+                }
+                info.handlers.push_back(h->tag());
+                handler_sites.push_back({cls, h->tag(), h});
+            }
             return;
         }
         if (a[0].is("new") && a.size() >= 3 && a[1].try_sym() && a[2].try_sym()) {
@@ -167,7 +203,7 @@ struct Checker {
             if (*method == Symbol(m)) return;
         auto handles = [&](Symbol c) {
             if (auto it = classes.find(c); it != classes.end())
-                for (Symbol h : it->second)
+                for (Symbol h : it->second.handlers)
                     if (h == *method) return true;
             const ScriptClass* sc = impl.script_class(c);
             return sc && sc->handler(*method);
@@ -201,7 +237,16 @@ struct Checker {
                        command.file(), command.line()));
     }
 
-    void call(const Array& command) {
+    // {object name ...}: `name` is sent, from `by`.
+    void sent(const Array& command, Symbol by) {
+        const auto name = command.size() > 1 ? command[1].try_sym() : std::nullopt;
+        if (!name) return;
+        auto [it, inserted] = send_index.try_emplace(*name, report.sends.size());
+        if (inserted) report.sends.push_back({*name, {}});
+        report.sends[it->second].sites.push_back({command.file(), command.line(), by});
+    }
+
+    void call(const Array& command, Symbol by) {
         const auto name = command[0].try_sym();
         const Type t = command[0].type();
         if (!name && t != Type::Command && t != Type::Var && t != Type::Object) {
@@ -211,7 +256,10 @@ struct Checker {
                                Str(type_name(t)) +
                                (op ? ": infix needs an operator between every two operands" : ""));
         }
-        if (!name) return;  // an object computed at run time
+        if (!name) {  // an object computed at run time: still a send of its second element
+            if (t == Type::Command || t == Type::Var || t == Type::Object) sent(command, by);
+            return;
+        }
         const uint32_t n = command.size() - 1;
         const Function* f = impl.find(*name);
         if (packs) {
@@ -226,14 +274,17 @@ struct Checker {
             return;
         }
         if (const Context::Impl::Slot* s = impl.slot(impl.named(*name))) {
+            sent(command, by);
             send(command, Symbol(impl.class_name(*s)), s->script ? nullptr : &s->object->type());
             return;
         }
         if (const Symbol type = impl.declared_object(*name); !type.empty()) {
+            sent(command, by);
             send(command, type, impl.type_named(type));
             return;
         }
         if (auto it = objects.find(*name); it != objects.end()) {
+            sent(command, by);
             send(command, it->second, impl.type_named(it->second));
             return;
         }
@@ -246,11 +297,69 @@ struct Checker {
         demand(*name, false, command);
     }
 
-    void walk(const Array& a, bool is_command) {
-        if (is_command && !a.empty()) call(a);
-        if (a.height() > 1)
-            for (const Node& n : a.nodes())
-                if (const Array* c = n.array()) walk(*c, n.type() == Type::Command);
+    // Whether class `c`'s (@handles ...) forms in the trees list `name`.
+    bool tree_lists(Symbol c, Symbol name) const {
+        const auto it = classes.find(c);
+        return it != classes.end() &&
+               std::find(it->second.handles.begin(), it->second.handles.end(), name) !=
+                   it->second.handles.end();
+    }
+
+    // The first (@handles ...) finding: a handler in the trees that its class, which
+    // declares, does not list, nor a base of it: in the trees, or as the Context has it
+    // (Impl::lists, with typed handlers). A class that declares nothing gets none.
+    void undeclared_handlers() {
+        for (const HandlerSite& h : handler_sites) {
+            const auto it = classes.find(h.cls);
+            const ScriptClass* sc = impl.script_class(h.cls);
+            if (!(it != classes.end() && it->second.declares) && !(sc && sc->declares)) continue;
+            if (tree_lists(h.cls, h.name) || impl.lists(h.cls, h.name)) continue;
+            const detail::TypeRecord* t = impl.type_named(h.cls);
+            if (t && std::any_of(t->bases.begin(), t->bases.end(),
+                                 [&](const auto* b) { return tree_lists(b->symbol, h.name); }))
+                continue;
+            report.warnings.push_back(make_error(ErrorCode::NotFound,
+                                                 Str(h.cls.str()) + " handles " + quoted(h.name) +
+                                                     ", which its (@handles ...) does not list",
+                                                 h.at->file(), h.at->line()));
+        }
+    }
+
+    // The second (@handles ...) finding: a name a class in the trees declares that
+    // nothing sends: no command in the trees (this call's, or a call before into the same
+    // report), and nothing in the message registry: no C++ message type of that name
+    // (add_message, a typed handler), no type's Binder::sends, no Context::sends. Once for
+    // each class and name, at its first (@handles ...).
+    void unsent_declarations() {
+        if (declared_sites.empty()) return;
+        HashMap<Symbol, bool> cpp;
+        for (const MessageInfo& m : impl.message_list()) cpp[m.name] = true;
+        Vec<std::pair<Symbol, Symbol>> told;
+        for (const HandlerSite& d : declared_sites) {
+            if (send_index.find(d.name) != send_index.end() || cpp.find(d.name) != cpp.end())
+                continue;
+            const std::pair<Symbol, Symbol> key{d.cls, d.name};
+            if (std::find(told.begin(), told.end(), key) != told.end()) continue;
+            told.push_back(key);
+            report.warnings.push_back(make_error(
+                ErrorCode::NotFound,
+                Str(d.cls.str()) + " declares it handles " + quoted(d.name) +
+                    ", which nothing sends: no script sends it, no C++ message type is named "
+                    "so, and no type declares it sends it",
+                d.at->file(), d.at->line()));
+        }
+    }
+
+    // `by`: the class whose handler, or the function whose body, holds the command.
+    void walk(const Array& a, bool is_command, Symbol by) {
+        if (is_command && !a.empty()) call(a, by);
+        if (a.height() <= 1) return;
+        Symbol inner = by;
+        if (is_command && a.size() >= 2 && a[1].try_sym() &&
+            (a[0].is("class") || a[0].is("extend") || a[0].is("func") || a[0].is("override")))
+            inner = *a[1].try_sym();
+        for (const Node& n : a.nodes())
+            if (const Array* c = n.array()) walk(*c, n.type() == Type::Command, inner);
     }
 };
 
@@ -264,9 +373,12 @@ void check(std::span<const Array* const> trees, const Context& ctx, CheckReport&
     b.warnings.assign(report.warnings.begin(), report.warnings.end());
     for (const CheckReport::Demand& d : report.demand)
         b.demand.push_back({d.name, d.stub, {d.sites.begin(), d.sites.end()}, d.on});
-    Checker c{ctx.impl(), b, options.packs, {}, {}, {}, {}, {}};
+    for (const CheckReport::Send& sd : report.sends)
+        b.sends.push_back({sd.name, {sd.sites.begin(), sd.sites.end()}});
+    Checker c{ctx.impl(), b, options.packs, {}, {}, {}, {}, {}, {}, {}, {}};
     for (size_t i = 0; i < b.demand.size(); ++i)
         c.demand_index[Checker::key(b.demand[i].name, b.demand[i].on)] = i;
+    for (size_t i = 0; i < b.sends.size(); ++i) c.send_index[b.sends[i].name] = i;
     // Every tree's definitions first, so a call in one file to a function another defines
     // counts as defined. The session's #shape forms are read too: a rule's calls are demand.
     Vec<const Array*> all(trees.data(), trees.data() + trees.size());
@@ -275,7 +387,9 @@ void check(std::span<const Array* const> trees, const Context& ctx, CheckReport&
     for (const Array* tree : all)
         if (tree) c.collect(*tree, false);
     for (const Array* tree : all)
-        if (tree) c.walk(*tree, false);
+        if (tree) c.walk(*tree, false, {});
+    c.undeclared_handlers();
+    c.unsent_declarations();
     Vec<CheckReport::Demand> demand;
     for (const Checker::DemandBuild& d : b.demand)
         demand.push_back({d.name, d.stub, List<CheckReport::Site>(d.sites), d.on});
@@ -283,6 +397,16 @@ void check(std::span<const Array* const> trees, const Context& ctx, CheckReport&
     report.errors = List<Error>(b.errors);
     report.warnings = List<Error>(b.warnings);
     report.demand = List<CheckReport::Demand>(demand);
+    Vec<CheckReport::Send> sends;
+    for (const Checker::SendBuild& sd : b.sends)
+        sends.push_back({sd.name, List<CheckReport::SendSite>(sd.sites)});
+    report.sends = List<CheckReport::Send>(sends);
+    // Each script function's bound, after the ones an earlier call found.
+    if (options.costs) {
+        Vec<CheckReport::Cost> costs(report.costs.begin(), report.costs.end());
+        collect_costs(ctx.impl(), trees, options, costs);
+        report.costs = List<CheckReport::Cost>(costs);
+    }
 
     // Repetition, across this call's trees.
     const List<Repeat> found = find_repeats(trees, options.repeats);
@@ -338,13 +462,15 @@ void check(const Config& cfg, const Context& ctx, CheckReport& report, const Che
     if constexpr (!kShipping) {
         Vec<Error> folds(report.warnings.begin(), report.warnings.end());
         const size_t before = folds.size();
+        // Each under the merge rules in force below it, as the root is.
+        const auto& impl = detail::ToolsAccess::impl(cfg);
+        detail::MergeScratch scratch;
         Ref<Array> stack = Array::make(0);
-        for (const Symbol name : cfg.layers()) {
-            if (!cfg.layer_enabled(name.str())) continue;
-            const Ref<Array> layer = cfg.layer_root(name.str());
-            if (!layer) continue;
-            config_internal::fold_warnings(*stack, *layer, folds);
-            stack = merge(*stack, *layer);
+        for (size_t i = 0; i < impl.layers.size(); ++i) {
+            const auto& l = impl.layers[i];
+            if (!l.options.enabled || !l.root) continue;
+            config_internal::fold_warnings(*stack, *l.root, impl.rules_below(i), folds);
+            stack = detail::merge_layer(*stack, *l.root, impl.rules_below(i), scratch);
         }
         if (folds.size() != before) report.warnings = List<Error>(folds);
     }
@@ -405,6 +531,14 @@ void write(const CheckReport& report, TextSink text) {
         out += "\n";
     }
     for (const Error& f : report.findings) out += "finding: " + Str(baker::to_string(f)) + "\n";
+    for (const CheckReport::Cost& c : report.costs) {
+        out += "cost: " + quoted(c.name) + " (" + Str(c.file.str()) + ":" +
+               detail::decimal(c.line) + "): ";
+        if (c.bound.bounded)
+            out += "at most " + detail::decimal(static_cast<int64_t>(c.bound.steps)) + " steps\n";
+        else
+            out += "unbounded: " + Str(baker::to_string(c.bound.why)) + "\n";
+    }
     text(out);
 }
 

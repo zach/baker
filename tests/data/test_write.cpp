@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <random>
 #include <string>
 
@@ -43,6 +44,15 @@ TEST_CASE("atoms print in their reparseable spelling") {
     CHECK(to_string(Node(0.001)) == "0.001");
     CHECK(to_string(Node(0.1)) == "0.1");
     CHECK(to_string(Node(0.1f)) == "0.10000000149011612");  // a float widened exactly
+    // Every NaN alike, whatever its sign or payload, on every platform and in both
+    // formatters.
+    for (const double nan :
+         {std::numeric_limits<double>::quiet_NaN(), -std::numeric_limits<double>::quiet_NaN(),
+          std::bit_cast<double>(uint64_t{0xfff8000000000001u})}) {
+        CHECK(to_string(Node(nan)) == "nan");
+        CHECK(baker::detail::format_double_fallback(nan) == "nan");
+    }
+    CHECK(to_string(Node(-std::numeric_limits<double>::infinity())) == "-inf");
     // A float a script function returns reads as its shortest decimal; zero keeps its sign.
     CHECK(baker::detail::float_to_decimal_double(0.1f) == 0.1);
     CHECK(Node(baker::detail::float_to_decimal_double(0.0f)).float_bits() == 0);

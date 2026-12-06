@@ -55,10 +55,13 @@ private:
     Impl* impl_;
 };
 
-// A method of a type described as data, for declare_type: its name and overloads.
+// A method of a type described as data, for declare_type: its name and overloads, and, as
+// the reference's `message` gives it, the typed message it answers ("" for none), so check
+// counts the method as declared and the message as registered.
 struct MethodDescription {
     Symbol name;
     std::span<const OverloadDescription> overloads;
+    std::string_view message{};
 };
 
 // Declares a type from its description (the reference's `types`), for a tool that checks

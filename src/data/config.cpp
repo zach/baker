@@ -764,7 +764,7 @@ Expected<void> Config::Impl::reread(const ReadContext& io, Vec<LayerState>& ls, 
         LayerState l = ls[i];
         const auto before = fresh.empty() ? session_below(io, ls, from) : fresh.back().after;
         if (l.path.empty()) {
-            l.after = before;
+            l.after = overlay_session(before, l);
         } else {
             l.broken = false;
             if (auto r = read(io, l, *before, read_ns); !r) {
@@ -887,10 +887,55 @@ Ref<Array> Config::Impl::scratch_root() const {
     for (const ScratchEntry& e : scratch) {
         Ref<Array> nest = Array::make_copy(e.values->nodes());
         for (size_t i = e.path.size() - 1; i-- > 0;) nest = array(e.path[i].name, Node(nest));
-        overlay =
-            detail::merge(*overlay, *array(Node(nest)), MergePolicy::Overwrite, merge_scratch);
+        overlay = detail::merge_layer(*overlay, *array(Node(nest)), rules_below(layers.size()),
+                                      merge_scratch);
     }
     return overlay;
+}
+
+void config_internal::whole_nodes(const Array& field, Vec<Node>& out) {
+    out.clear();
+    for (size_t k = 1; k < field.size(); ++k)
+        if (const Array* m = field[k].try_array(); !(m && !m->tag().empty() && m->tag().is_meta()))
+            out.push_back(field[k]);
+}
+
+bool Config::Impl::whole_at(const Path& path) const {
+    const detail::WholeRules* rules = rules_below(layers.size());
+    if (!rules || path.empty() || path[path.size() - 1].is_index) return false;
+    Symbol chain[Path::kMaxSegments];
+    for (size_t i = 0; i + 1 < path.size(); ++i) {
+        if (path[i].is_index) return false;
+        chain[i] = path[i].name;
+    }
+    return rules->here({chain, path.size() - 1}, path[path.size() - 1].name);
+}
+
+std::optional<Error> Config::Impl::inside_whole(const Path& path) const {
+    const detail::WholeRules* rules = rules_below(layers.size());
+    if (!rules) return std::nullopt;
+    Symbol chain[Path::kMaxSegments];
+    for (size_t i = 0; i + 1 < path.size() && !path[i].is_index; ++i) {
+        if (rules->here({chain, i}, path[i].name))
+            return refused(quoted(path) + " is inside '" + Str(path[i].name.str()) +
+                           "', which is one value ((@whole)): set '" + Str(path[i].name.str()) +
+                           "' whole");
+        chain[i] = path[i].name;
+    }
+    return std::nullopt;
+}
+
+bool Config::Impl::current_whole(const Config& c, const Path& path, Vec<Node>& out) const {
+    Values v;
+    switch (c.scratch_values(path, v)) {
+        case ScratchHit::Found: out.assign(v.begin(), v.end()); return true;
+        case ScratchHit::PastEnd: out.clear(); return false;
+        case ScratchHit::None: break;
+    }
+    detail::Resolved r;
+    if (detail::resolve(*c.root_, path, r) != detail::ResolveStatus::Ok || !r.array) return false;
+    whole_nodes(*r.array, out);
+    return true;
 }
 
 bool Config::Impl::current(const Config& c, const Path& path, Vec<Node>& out) const {
@@ -997,17 +1042,38 @@ void Config::Impl::put(Config& c, const Path& target, std::span<const Node> valu
 }
 
 Ref<Array> Config::Impl::merged() const {
-    Ref<Array> r = Array::make(0);
     merge_scratch.aliases = false;
     for (const LayerState& l : layers)
         merge_scratch.aliases = merge_scratch.aliases || (l.options.enabled && l.aliases);
-    for (const LayerState& l : layers)
-        if (l.options.enabled)
-            r = detail::merge(*r, *l.root, MergePolicy::Overwrite, merge_scratch);
+    Ref<Array> r = merged_below(layers.size());
     if (scratch_enabled)
         if (Ref<Array> s = scratch_root())
-            r = detail::merge(*r, *s, MergePolicy::Overwrite, merge_scratch);
+            r = detail::merge_layer(*r, *s, rules_below(layers.size()), merge_scratch);
     return r;
+}
+
+const Rc<detail::WholeRules>& Config::Impl::gather_rules(size_t n, const Rc<LoadSession>& s) const {
+    const std::span<const ShapeDecl> shapes = s->shapes();
+    const auto declares = [&](Symbol root) {
+        return std::any_of(shapes.begin(), shapes.end(),
+                           [&](const ShapeDecl& d) { return d.root == root; });
+    };
+    Vec<Symbol> off(alloc);
+    for (size_t j = 0; j < n; ++j)
+        if (!layers[j].options.enabled && layers[j].root && declares(layers[j].root->file()))
+            off.push_back(layers[j].root->file());
+    if (off.empty()) return detail::SessionAccess::whole_rules_ref(*s);
+    for (const GatheredRules& g : gathered)
+        if (g.session.get() == s.get() && g.off == off) return g.rules;
+    Vec<ShapeDecl> kept(alloc);
+    for (const ShapeDecl& d : shapes)
+        if (std::find(off.begin(), off.end(), d.root) == off.end()) kept.push_back(d);
+    if (gathered.size() >= 8) gathered.clear();
+    GatheredRules& g = gathered.emplace_back(alloc);
+    g.session = s;
+    g.off = std::move(off);
+    g.rules = detail::build_whole_rules({kept.data(), kept.size()}, *s, alloc);
+    return g.rules;
 }
 
 void Config::Impl::refresh_read() {
@@ -1098,7 +1164,17 @@ Config::Config(ConfigOptions options, const Allocator& allocator)
     impl_->stack_image.assign(options.stack_image);
     impl_->options.stack_image = impl_->stack_image;
     if (TweakRegistry* reg = options.tweaks) {
-        reg->config_ = this;
+        // A registry is one live Config's: a second binding its tweaks would race with the
+        // first on another thread, and silently take them over on the same one.
+        reg->lock();
+        const bool taken = reg->config_ != nullptr;
+        if (!taken) reg->config_ = this;
+        reg->unlock();
+        if (taken) {
+            impl_->options.tweaks = nullptr;
+            impl_->registry_refused = true;
+            return;
+        }
         ReloadRecord unused;
         uint64_t t = 0;
         impl_->commit(*this, unused, t);  // binds the registered tweaks (to nothing yet)
@@ -1106,8 +1182,11 @@ Config::Config(ConfigOptions options, const Allocator& allocator)
 }
 
 Config::~Config() {
-    if (TweakRegistry* reg = impl_->options.tweaks; reg && reg->config_ == this)
-        reg->config_ = nullptr;
+    if (TweakRegistry* reg = impl_->options.tweaks) {
+        reg->lock();
+        if (reg->config_ == this) reg->config_ = nullptr;
+        reg->unlock();
+    }
     const Allocator alloc = impl_->alloc;
     detail::destroy(alloc, impl_);
 }
@@ -1138,6 +1217,17 @@ void Config::set_writer(Writer writer) {
 
 void Config::set_warning_handler(Callback<void(const Error&)> handler) {
     impl_->warn = std::move(handler);
+    if (impl_->registry_refused && impl_->warn) impl_->warn(registry_refusal());
+}
+
+bool Config::tweaks_refused() const noexcept {
+    return impl_->registry_refused;
+}
+
+Error Config::registry_refusal() {
+    return refused(
+        "the tweak registry is bound to another live Config, so this one binds no "
+        "tweaks: give each Config its own registry (ConfigOptions::tweaks), or none");
 }
 
 std::span<const Ref<Array>> Config::Impl::stack_layers(const Ref<Array>& candidate,
@@ -1269,14 +1359,10 @@ Expected<void> Config::Impl::push_read(Config& c, LayerState&& layer, LayerOptio
     // the write-back code it reaches, stay out of a shipped game.
     if constexpr (!kShipping) {
         if (!opts.policy && warn && layer.root->has_marker()) {
-            Ref<Array> stack = Array::make(0);
-            for (size_t i = 0; i < *at; ++i)
-                if (layers[i].options.enabled)
-                    stack = detail::merge(*stack, *layers[i].root, MergePolicy::Overwrite,
-                                          merge_scratch);
+            const Ref<Array> stack = merged_below(*at);
             Vec<Node> v(alloc);
             Vec<Error> found(alloc);
-            for (const Leaf& leaf : leaves_of(*layer.root))
+            for (const Leaf& leaf : leaves_of(*layer.root, rules_below(*at)))
                 row_warnings(*leaf.holder, leaf.path,
                              below_nodes(*stack, Path(leaf.path), *leaf.holder, v) ? &v : nullptr,
                              *stack, found);
@@ -1448,7 +1534,7 @@ Expected<void> Config::set_defines(std::span<const std::string_view> names) {
         LayerState& l = fresh[i];
         const Rc<LoadSession> before = impl_->session_below(fresh, i);
         if (l.path.empty()) {  // an overlay reads nothing: its session is the one below
-            l.after = before;
+            l.after = impl_->overlay_session(before, l);
             continue;
         }
         const bool touched =
@@ -1654,7 +1740,10 @@ Expected<uint32_t> Config::push_image_layers(std::span<const ProjectLayer> layer
         const detail::ImageSection* s =
             section_named(detail::ImageSection::Kind::Layer, l.name.str());
         if (!s) break;
-        auto tree = detail::read_image_layer(s->bytes, l.name.str(), impl_->base);
+        // Replayed into a copy of the base: the #shape forms a section records are its
+        // layer's, which govern only the layers above it.
+        LoadSession record = impl_->base;
+        auto tree = detail::read_image_layer(s->bytes, l.name.str(), record);
         if (!tree) {
             impl_->hold_tables = false;
             return Unexpected(std::move(tree).error());
@@ -1667,8 +1756,14 @@ Expected<uint32_t> Config::push_image_layers(std::span<const ProjectLayer> layer
         }
         // The section's record says whether the layer carries aliases or IDs:
         // the merge resolves by them only when some layer does.
-        if (const auto li = impl_->find_layer(l.name.str()))
-            impl_->layers[*li].aliases = detail::SessionAccess::aliases(impl_->base) > 0;
+        if (const auto li = impl_->find_layer(l.name.str())) {
+            LayerState& pushed = impl_->layers[*li];
+            pushed.aliases = detail::SessionAccess::aliases(record) > 0;
+            const auto shapes = record.shapes().subspan(
+                std::min(impl_->base.shapes().size(), record.shapes().size()));
+            pushed.shapes.assign(shapes.data(), shapes.data() + shapes.size());
+            pushed.after = impl_->overlay_session(impl_->session_below(impl_->layers, *li), pushed);
+        }
         ++taken;
     }
     impl_->hold_tables = false;
@@ -1989,6 +2084,7 @@ Expected<void> Config::set(const Path& path, std::span<const Node> values) {
         if (path[i].is_index)
             return Unexpected(
                 refused("cannot set a value inside an indexed element: " + quoted(path)));
+    if (auto e = impl_->inside_whole(path)) return Unexpected(std::move(*e));
     if (!last_is_index(path)) {
         impl_->put(*this, path, values);
         return {};

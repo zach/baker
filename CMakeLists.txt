@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(baker VERSION 0.9.0 LANGUAGES CXX)
+project(baker VERSION 0.10.0 LANGUAGES CXX)
 
 option(BAKER_BUILD_SCRIPT     "Build baker::script (evaluation, objects, tasks)" ON)
 option(BAKER_BUILD_SHAPE      "Build baker::shape (data-declared shapes)" ON)
@@ -145,12 +145,14 @@ add_library(baker_data
   src/data/config.cpp
   src/data/config_loop.cpp
   src/data/config_write.cpp
+  src/data/config_leaves.cpp
   src/data/config_check.cpp
   src/data/curve.cpp
   src/data/project.cpp
   src/data/error.cpp
   src/data/lookup.cpp
   src/data/merge.cpp
+  src/data/whole.cpp
   src/data/node.cpp
   src/data/list_dir.cpp
   src/data/parse.cpp
@@ -174,6 +176,7 @@ if(BAKER_BUILD_SCRIPT)
     src/script/builtins.cpp
     src/script/check.cpp
     src/script/context.cpp
+    src/script/cost.cpp
     src/script/object.cpp
     src/script/request.cpp
     src/script/script_tasks.cpp

@@ -263,11 +263,17 @@ struct Basis {
     std::span<const Config::Validator* const> validators;
     detail::MergeScratch& scratch;
     const Allocator& alloc;
+    const detail::WholeRules* whole = nullptr;  // the merge rules in force below the candidate
 };
 
-// The layer's folds of a list of same-tagged records below it, defined below.
+// The layer's folds of a list of same-tagged records below it, defined below; none
+// at or inside a field `rules` name whole. `Ruled` is `rules != nullptr`: a stack with
+// no rules runs the walk it ran before them.
+template <bool Ruled>
 void folds(Finder& finder, const Array& below, const Array& layer, size_t first, Vec<Symbol>& tags,
-           Vec<Error>& out);
+           const detail::WholeRules* rules, Vec<Error>& out);
+void folds_of(Finder& finder, const Array& below, const Array& layer, Vec<Symbol>& tags,
+              const detail::WholeRules* rules, Vec<Error>& out);
 
 // The candidate `tree` (with a file layer's #autorun `commands`, read with `session`) on top
 // of the basis: its effect, the policy's refusals, and the validators' warnings,
@@ -341,7 +347,7 @@ LayerReport run_check(const Basis& b, std::string_view name, const Ref<Array>& c
     // A list of same-tagged records the layer folds: for the tools, not a shipped game.
     if constexpr (!kShipping) {
         Vec<Symbol> tags(alloc);
-        folds(finder, stack, tree, 0, tags, warnings);
+        folds_of(finder, stack, tree, tags, b.whole, warnings);
     }
     if (b.scratch.aliases) finder.merged = &stack;
     // supplier() and source_in(), through the finder: the enabled layer, from the top, whose
@@ -365,7 +371,7 @@ LayerReport run_check(const Basis& b, std::string_view name, const Ref<Array>& c
         return std::nullopt;
     };
     Vec<Node> below;
-    const Vec<Leaf> leaves = leaves_of(tree);
+    const Vec<Leaf> leaves = leaves_of(tree, b.whole);
     size_t chars = 0;
     for (const Leaf& leaf : leaves) chars += leaf.path.size();
     ReportTexts text(leaves.size(), chars);  // the entries' paths, interned never
@@ -373,8 +379,12 @@ LayerReport run_check(const Basis& b, std::string_view name, const Ref<Array>& c
         const Path path(leaf.path);
         const bool removal = detail::is_removal(*leaf.holder);
         const bool verb = detail::composes(*leaf.holder);
-        const bool exists =
-            verb ? finder.list(stack, path, below) : finder.values(stack, path, below);
+        // A whole field's value below is its children, tagged or not.
+        const Array* whole = leaf.whole ? row_at(stack, path) : nullptr;
+        if (whole) whole_nodes(*whole, below);
+        const bool exists = leaf.whole ? whole != nullptr
+                            : verb     ? finder.list(stack, path, below)
+                                       : finder.values(stack, path, below);
         LayerEffectEntry e{};
         e.path = text(leaf.path);
         e.values = RowValues({leaf.values.data(), leaf.values.size()});
@@ -383,7 +393,7 @@ LayerReport run_check(const Basis& b, std::string_view name, const Ref<Array>& c
         e.source = Source{layer, leaf.holder->file(), leaf.holder->line()};
         if (exists) {
             e.below = RowValues({below.data(), below.size()});
-            e.below_source = below_source(path, verb);
+            e.below_source = below_source(path, verb || leaf.whole);
         }
         if (leaf.holder->has_marker()) {  // a verb or a pin
             e.stale = stale(*leaf.holder, exists ? &below : nullptr);
@@ -438,7 +448,7 @@ LayerReport run_check(const Basis& b, std::string_view name, const Ref<Array>& c
     }
 
     // The validators, over the stack with the candidate on top.
-    const Ref<Array> merged = detail::merge(stack, tree, MergePolicy::Overwrite, b.scratch);
+    const Ref<Array> merged = detail::merge_layer(stack, tree, b.whole, b.scratch);
     Vec<Ref<Array>> layers(alloc);
     layers.assign(b.layers.data(), b.layers.data() + b.layers.size());
     layers.push_back(candidate);
@@ -483,17 +493,15 @@ LayerReport Config::Impl::check_candidate(const Config& c, std::string_view name
     Vec<const Validator*> all(alloc);
     for (const Check& v : validators) all.push_back(&v.fn);
     // Below the top, the stack is the layers under the candidate's place, merged anew.
-    Ref<Array> under = c.root();
-    if (below < layers.size()) {
-        under = Array::make(0);
-        for (size_t i = 0; i < below; ++i)
-            if (layers[i].options.enabled)
-                under =
-                    detail::merge(*under, *layers[i].root, MergePolicy::Overwrite, merge_scratch);
-    }
-    const Basis b{*under,  stack_layers(nullptr, below), {names.data(), names.size()},
-                  as_read, {all.data(), all.size()},     merge_scratch,
-                  alloc};
+    const Ref<Array> under = below < layers.size() ? merged_below(below) : c.root();
+    const Basis b{*under,
+                  stack_layers(nullptr, below),
+                  {names.data(), names.size()},
+                  as_read,
+                  {all.data(), all.size()},
+                  merge_scratch,
+                  alloc,
+                  rules_below(below)};
     return run_check(b, name, candidate, commands, session, policy, read_warnings);
 }
 
@@ -501,7 +509,7 @@ LayerReport Config::Impl::check_left_out(const Config& c, const Ref<Array>& cand
                                          const LoadSession& session,
                                          const LayerPolicy& policy) const {
     const Ref<Array> merged =
-        detail::merge(*c.root(), *candidate, MergePolicy::Overwrite, merge_scratch);
+        detail::merge_layer(*c.root(), *candidate, rules_below(layers.size()), merge_scratch);
     const ValidatorStack with{*merged, stack_layers(candidate), session, candidate.get()};
     Vec<Error> warnings(alloc);
     for (const Check& v : validators)
@@ -600,6 +608,7 @@ struct LayerChecker::State {
     Vec<Config::Validator> validators{alloc};  // the any_thread ones
     bool left_out = false;                     // and there were others
     bool aliases = false;                      // some layer has an (@aka ...)
+    Rc<detail::WholeRules> whole;              // the merge rules above the stack
     std::atomic<uint32_t> refs{1};
 };
 
@@ -633,10 +642,14 @@ auto on_state(const LayerChecker::State& st, F&& check) {
     scratch.aliases = st.aliases;
     Vec<const Config::Validator*> validators(st.alloc);
     for (const Config::Validator& v : st.validators) validators.push_back(&v);
-    const Basis b{
-        *st.root,   {st.layers.data(), st.layers.size()},   {st.names.data(), st.names.size()},
-        st.session, {validators.data(), validators.size()}, scratch,
-        st.alloc};
+    const Basis b{*st.root,
+                  {st.layers.data(), st.layers.size()},
+                  {st.names.data(), st.names.size()},
+                  st.session,
+                  {validators.data(), validators.size()},
+                  scratch,
+                  st.alloc,
+                  st.whole.get()};
     return check(b);
 }
 
@@ -690,6 +703,7 @@ LayerChecker Config::checker(const Allocator& allocator) const {
             st.names.emplace_back(l.name);
         }
     st.session = impl_->as_read;
+    st.whole = impl_->shared_rules_below(impl_->layers.size());
     st.session.allocator = &st.alloc;  // a candidate's tree is the checker's
     for (const Impl::Check& v : impl_->validators) {
         if (v.options.any_thread)
@@ -711,8 +725,9 @@ bool merges_by_tag(const Node& n) {
 }
 
 // `tags`: the keys down to `layer`, made a path only for a warning.
+template <bool Ruled>
 void folds(Finder& finder, const Array& below, const Array& layer, size_t first, Vec<Symbol>& tags,
-           Vec<Error>& out) {
+           const detail::WholeRules* rules, Vec<Error>& out) {
     // Neither array repeating a tag, the usual case, each key needs only its record below.
     // Asked at the first key: a leaf, (price 30), has none and costs nothing.
     int8_t layer_repeats = -1, below_repeats = -1;
@@ -720,6 +735,11 @@ void folds(Finder& finder, const Array& below, const Array& layer, size_t first,
         if (!merges_by_tag(layer[i])) continue;
         const Array& row = *layer[i].try_array();
         const Symbol tag = row.tag();
+        // A whole field is replaced, and the rows it holds are its value, not records.
+        if constexpr (Ruled)
+            if (rules->mentions(tag) && detail::verb_of(row) == detail::Marker::None &&
+                rules->governs({tags.data(), tags.size()}, tag))
+                continue;
         if (layer_repeats < 0) {
             layer_repeats = finder.repeats(layer) ? 1 : 0;
             below_repeats = finder.repeats(below) ? 1 : 0;
@@ -758,18 +778,28 @@ void folds(Finder& finder, const Array& below, const Array& layer, size_t first,
             w.set_path(at.view());
             out.push_back(std::move(w));
         }
-        if (row.size() > 1 && under->size() > 1) folds(finder, *under, row, 1, tags, out);
+        if (row.size() > 1 && under->size() > 1)
+            folds<Ruled>(finder, *under, row, 1, tags, rules, out);
         tags.pop_back();
     }
+}
+
+void folds_of(Finder& finder, const Array& below, const Array& layer, Vec<Symbol>& tags,
+              const detail::WholeRules* rules, Vec<Error>& out) {
+    if (rules)
+        folds<true>(finder, below, layer, 0, tags, rules, out);
+    else
+        folds<false>(finder, below, layer, 0, tags, rules, out);
 }
 
 }  // namespace
 
 namespace config_internal {
-void fold_warnings(const Array& below, const Array& layer, Vec<Error>& out) {
+void fold_warnings(const Array& below, const Array& layer, const detail::WholeRules* rules,
+                   Vec<Error>& out) {
     Finder finder(default_allocator(MemoryKind::Config));
     Vec<Symbol> tags;
-    folds(finder, below, layer, 0, tags, out);
+    folds_of(finder, below, layer, tags, rules, out);
 }
 }  // namespace config_internal
 

@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 
 FAILURES = []
+SHIPPING = False
 
 
 def expect(cond, what):
@@ -41,7 +42,7 @@ class Stack:
 def check(s):
     code, out, _ = s.run("check")
     r = json.loads(out)
-    expect(code == 0 and r["passed"] and r["schema"] == "baker.check/1.5", "clean data passes")
+    expect(code == 0 and r["passed"] and r["schema"] == "baker.check/1.7", "clean data passes")
     code, out, err = s.run("check", agent="(waves {spawnn grunt 3})\n")
     r = json.loads(out)
     expect(code == 1 and [d["name"] for d in r["demand"]] == ["spawnn"] and "spawnn" in err,
@@ -112,12 +113,49 @@ def reference(s):
     code, out, _ = s.run("reference", "--baker-json", agent="")
     r = json.loads(out)
     names = [f["name"] for f in r["reference"]["functions"]]
-    expect(code == 0 and r["reference"]["schema"] == "baker.reference/1.6" and "spawn" in names,
+    expect(code == 0 and r["reference"]["schema"] == "baker.reference/1.8" and "spawn" in names,
            "reference --baker-json: the game's functions")
-    expect(r["shapes"]["schema"] == "baker.shapes/1.8" and r["tweaks"]["schema"] == "baker.tweaks/1.6",
+    expect(r["shapes"]["schema"] == "baker.shapes/1.9" and r["tweaks"]["schema"] == "baker.tweaks/1.6",
            "reference --baker-json: tweaks and shapes")
     code, out, _ = s.run("reference")
     expect(code == 0 and "spawn" in out, "reference: Markdown")
+
+
+def messages(s):
+    """messages NAME: what handles one message and what sends it, as text or JSON."""
+    agent = ("#autorun {class Turret (@handles alarm tick) (alarm ($l) 0)\n"
+             "   (tick () {$this alarm 2})}\n")
+    code, out, _ = s.run("messages", "alarm", agent=agent)
+    expect(code == 0 and out == (
+        "'alarm'\n"
+        "  C++ type AlarmMsg (int32)" + ("" if SHIPPING else ": Raised by a sensor.") + "\n"
+        "handled by\n"
+        "  Guard: native\n"
+        "  Turret: script\n"
+        "sent by\n"
+        "  C++: the message type AlarmMsg\n"
+        "  C++: type Sensor\n"
+        "  script: data/agent.dta:2 (Turret)\n"), f"messages: as text: {out!r}")
+    code, out, _ = s.run("messages", "alarm", "--baker-json", agent=agent)
+    r = json.loads(out)
+    expect(code == 0 and r["schema"] == "baker.message/1" and r["name"] == "alarm",
+           "messages --baker-json: baker.message/1")
+    expect([t["type"] for t in r["types"]] == ["AlarmMsg"] and
+           [f["type"] for f in r["types"][0]["fields"]] == ["int32"],
+           "messages --baker-json: the C++ message type and its fields")
+    expect([(h["type"], h["from"], h["declared"]) for h in r["handled_by"]] ==
+           [("Guard", "native", True), ("Turret", "script", True)], "messages --baker-json: handlers")
+    expect([(x["from"], x["by"], x["file"], x["line"]) for x in r["sent_by"]] ==
+           [("registry", "AlarmMsg", "", 0), ("type", "Sensor", "", 0),
+            ("script", "Turret", "data/agent.dta", 2)], f"messages --baker-json: senders: {r}")
+    code, out, _ = s.run("messages", "tick", agent=agent)
+    expect(code == 0 and out == "'tick'\nhandled by\n  Turret: script\nsent by\n  C++: the host\n",
+           f"messages: a name the host sends untyped: {out!r}")
+    code, out, _ = s.run("messages", "nobody", agent="")
+    expect(code == 0 and out == "'nobody'\nhandled by nothing\nsent by nothing\n",
+           f"messages: a name nothing handles or sends: {out!r}")
+    code, _, err = s.run("messages", agent="")
+    expect(code == 2 and "messages takes NAME" in err, "messages: NAME is required")
 
 
 def eval_json(s):
@@ -453,12 +491,32 @@ def command_line(s):
     expect(code == 2 and "--baker-seed" in err, "a bad flag: exit 2")
 
 
+def whole_fields(s):
+    """format with a (@whole) field: its children are its value, so no ID is minted inside one."""
+    default = s.dir / "data" / "default.dta"
+    text = default.read_text()
+    default.write_text(text + "#shape (gate (@at gates) (@keyed) (when any (@whole)))\n"
+                       "(gates (g1 (when (all (lit 1) (dry 2)))))\n")
+    code, out, err = s.run("format", "--baker-mint-ids", "gates", agent="")
+    after = default.read_text()
+    expect(code == 0 and after.count("(@id ") == 1 and "(g1 (@id " in after,
+           f"the record gets an ID, nothing inside its whole field: {err} {after}")
+    code, _, err = s.run("format", "--baker-mint-ids", "gates.g1.when", agent="")
+    expect(code == 2 and "'gates.g1.when' is inside 'when', which is one value ((@whole))" in err,
+           f"a table inside a whole field: {err}")
+    code, _, err = s.run("format", "--baker-mint-ids", "gates.g1.when.all", agent="")
+    expect(code == 2 and "is inside 'when'" in err, f"a table deeper inside a whole field: {err}")
+    default.write_text(text)
+
+
 def main():
     if len(sys.argv) not in (3, 4):
         print(__doc__)
         return 2
-    writes = shipping if sys.argv[3:] == ["shipping"] else diff_and_promote
-    for case in (check, views, aliases, renames, mint_ids, rename, assets, tables, bake, reference, eval_json, writes, host_io, scenarios, command_line,
+    global SHIPPING
+    SHIPPING = sys.argv[3:] == ["shipping"]
+    writes = shipping if SHIPPING else diff_and_promote
+    for case in (check, views, aliases, renames, mint_ids, whole_fields, rename, assets, tables, bake, reference, messages, eval_json, writes, host_io, scenarios, command_line,
                  format_files):
         case(Stack(sys.argv[1], sys.argv[2]))
     print(f"{len(FAILURES)} failures" if FAILURES else "all passed")

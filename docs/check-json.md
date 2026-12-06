@@ -36,20 +36,22 @@ reads `passed` and shows the lists:
   end. Strings escape `"`, `\`, and control characters (`\n`, `\t`, `\u00XX`); other
   characters are written as they are. Numbers are integers.
 - **Versioning.** `schema` is `baker.check/MAJOR` while the minor version is 0, then
-  `baker.check/MAJOR.MINOR` (now `baker.check/1.5`). A field is only ever added with a new
+  `baker.check/MAJOR.MINOR` (now `baker.check/1.7`). A field is only ever added with a new
   minor version, which old readers can ignore; a field is removed or renamed, or its meaning
   changed, only with a new major version. 1.5 adds no field: a path to metadata is spelled
-  with its sigil, `box.width.@note`, as the data spells it.
+  with its sigil, `box.width.@note`, as the data spells it. 1.6 adds `sends`, 1.7 `costs`.
 
 ## The object
 
 | Field | Type | Contents |
 |---|---|---|
-| `schema` | string | `"baker.check/1.5"` |
+| `schema` | string | `"baker.check/1.7"` |
 | `passed` | boolean | `CheckReport::ok()`: no errors, no load problems, no shape or tweak errors, and, when unresolved calls fail, no unresolved demand (1.1; tweak errors 1.3) |
 | `errors` | list of problems | calls with the wrong arguments for every overload |
-| `warnings` | list of problems | the one-way rule: a harder pack calling a softer one's function |
+| `warnings` | list of problems | the one-way rule: a harder pack calling a softer one's function; a handler its class's `(@handles ...)` does not list, and a message a class declares that nothing sends ([language](language.md#declaring-the-messages-a-class-handles-handles)) (1.6) |
 | `demand` | list of demands | functions and methods called but not defined, or stubs |
+| `sends` | list of sends | every message the trees send to an object, with each site (1.6) |
+| `costs` | list of costs | under `CheckOptions::costs`, each script function the trees define, with the most steps a call can spend (`cost_bound`); `[]` otherwise (1.7) |
 | `repeats` | list of repeats | subtrees repeated across the trees of one `check` call |
 | `findings` | list of problems | informational: packs that declare one owner |
 | `load` | list of problems | what loading the data reported: a file that did not parse, an `#autorun` command that failed. Filled by the host (1.1) |
@@ -57,7 +59,6 @@ reads `passed` and shows the lists:
 | `shape_warnings` | list of problems | fields no shape declares, and a view the game compiled against another layout of its shape (`--baker-strict-views` moves those to `shape_errors`); never a failure. Filled by the host (1.1) |
 | `tweak_errors` | list of problems | the data against the tweaks the Config binds: a value that does not convert to its tweak's type, a number outside its tweak's range, a symbol outside its `one_of`. Filled by `check` of a Config (1.3) |
 | `tweak_warnings` | list of problems | a tweak whose path the data lacks, so it keeps its default; a key beside a group's tweaks that no tweak reads, as a misspelled key looks. Never a failure (1.3) |
-
 | `packs` | list of packs | the session's packs and their harness metadata; empty without a session |
 | `defines` | list of defines | the flags that stood for the read, in the order made: `name`, `origin` (`"host"`, `"project"` or `"file"`), and for a file's `#define` its `file` and `line`; empty without a session (1.4) |
 
@@ -85,6 +86,26 @@ then `message`:
 | `on` | string | for a method, the class of the object it was sent to; else `""` |
 | `stub` | boolean | true: the function exists with status `stub`; false: nothing defines it |
 | `sites` | list of sites | every call, sorted by `file`, then `line` |
+
+**A send** (1.6), sorted by `name`: each command `{object name ...}` in the trees whose
+object is a named object, one the trees `{new}`, a variable, `$this` or a command's result
+(an object computed at run time counts):
+
+| Field | Type | Contents |
+|---|---|---|
+| `name` | string | the message sent |
+| `sites` | list | each command, sorted by `file`, `line`, then `by`: `file`, `line`, and `by`, the class whose handler holds it, or the function (`{func}`, `{override}`) whose body does; `""` at a file's top level |
+
+**A cost** (1.7), in the order the trees first define each function, a later definition of
+the same name bounding it:
+
+| Field | Type | Contents |
+|---|---|---|
+| `name` | string | the function (`{func}`, `{override}`) |
+| `file`, `line` | string, integer | where the definition it bounds is, the last in the trees |
+| `bounded` | boolean | whether any call has a bound |
+| `steps` | integer or `null` | the most steps a call with arguments that cost nothing can spend, in the run-time count's units; `null` when unbounded |
+| `why` | object or `null` | when unbounded, the first reason: `code`, `file`, `line` and `message` (`"'fib' calls itself"`), located at the call that gives it |
 
 **A repeat**, in the order `find_repeats` gives (first site, then size, largest first, then
 text):

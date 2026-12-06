@@ -20,6 +20,7 @@ the examples handle each one.
 - [Linking a shipped game](#linking-a-shipped-game)
 - [Memory budgets](#memory-budgets)
 - [Harness packs](#harness-packs)
+- [Events in data: who handles and who sends](#events-in-data-who-handles-and-who-sends)
 - [A developer console over `eval`](#a-developer-console-over-eval)
 - [Threads](#threads)
 - [Agreeing on the data: lockstep, replays, saves](#agreeing-on-the-data-lockstep-replays-saves)
@@ -771,10 +772,66 @@ budgets on the Context bound it, on one thread or many.
   live overlay can stay shallow and still hang a frame. `Context::set_step_budget(n)` gives
   the Context n steps; every call spends one, so a script spends the same on every run, as
   a replay or a headless simulation needs.
-- **When the steps run out** the call fails with a Limit error, and so does every call
-  after it until the budget is set again: set it once a frame, or before each console
-  command. A Scheduler's tick stops at that point, so a runaway task ends with the error
-  and the tasks after it wait for the next tick rather than fail with it.
+- **When the steps run out** the call fails with a Limit error that names the budget ("the
+  step budget of 10000 ran out"), and so does every call after it until the budget is set
+  again: set it once a frame, or before each console command. A Scheduler's tick stops at
+  that point, so a runaway task ends with the error and the tasks after it wait for the
+  next tick rather than fail with it.
+- **A budget for one evaluation.** `ctx.eval(node, {.steps = 500})`, `ctx.run(nodes, {...})`
+  and `eval_request(ctx, line, sink, {...})` take an `EvalLimits` and run one mod's command,
+  one handler or one console request on at most that many steps. It nests inside the
+  Context's budget: the evaluation runs on whichever is smaller, and what it spends comes off
+  both, so a per-frame budget still bounds every mod together. When its own budget runs out the call fails and
+  the hook is not asked, since a per-call limit is meant to be hard; the Context keeps what
+  it had beyond it, so the next mod's command runs. `eval_request`'s reply says what the
+  request spent (`"steps"`).
+
+  ```cpp
+  ctx.set_step_budget(200'000);                      // the frame, every mod together
+  for (const Node& handler : mod_handlers)
+      if (auto r = ctx.eval(handler, {.steps = 5'000}); !r) disable_mod(r.error());
+  ```
+- **All or nothing.** A command stopped halfway leaves what it did so far: half a quest
+  given, an object made and never set up. `{.atomic = true}` undoes, when the evaluation
+  fails for any reason, what its script changed, newest first: variables it stored (not
+  those its own calls bound), parameters set on objects, objects it made with `{new}` and
+  its `{delete}`s, its `{func}`, `{override}`, `{class}` and `{extend}` definitions, and
+  the tasks it spawned. A task it cancels is cancelled when it succeeds. A native that
+  changes Baker-owned state registers its own undo with `args.on_rollback(fn, user)`,
+  called with `true` if the evaluation fails and `false` once it has succeeded, to release
+  `user`; the console's `config.set` restores the path's live value this way. What a native
+  does to the game's own state, a typed property's setter included, is the game's to undo.
+  Without `atomic` nothing is recorded; with it each change records one entry in storage the
+  Context keeps, so a warm evaluation that succeeds allocates nothing for it.
+
+  ```cpp
+  if (auto r = ctx.eval(handler, {.steps = 5'000, .atomic = true}); !r)
+      disable_mod(r.error());  // and the world is as it was before the handler ran
+  ```
+- **Natives that do more than a call.** A native costs one step unless it says otherwise.
+  Give one that does the work of many calls a cost, `ctx.func("path_find", f)->cost(40)`,
+  and have one that walks data spend as it goes, `args.spend(entries.size())`, which fails
+  with the same Limit error when the budget cannot cover it. A native that calls back into
+  script, or evaluates a raw argument in a loop, spends through those calls already; mark it
+  `cost_unbounded()`, and a raw-argument native that evaluates each argument once
+  `evaluates_once()`, so that a bound computed before running (below) is honest. Baker's
+  own built-ins declare theirs.
+- **A bound before running.** `baker::cost_bound(ctx, command)` reads a command, or
+  `cost_bound(ctx, name)` a function, against what the Context defines and evaluates
+  nothing: it returns the most steps a run can spend, or that no bound exists and why (a
+  recursion, a name nothing defines, a native that declares none). A mod loader can refuse a
+  handler before running it, or give it a budget it is known to fit:
+
+  ```cpp
+  auto bound = baker::cost_bound(ctx, handler);
+  if (!bound.bounded) return reject_mod(bound.why);   // "'spread' calls itself"
+  if (bound.steps > 5'000) return reject_mod("too much work a frame");
+  ```
+
+  Pass the mod's own trees to bound its functions over the Context's, and
+  `CheckOptions::costs` has `check` list each script function's bound (`cost:` lines, and
+  `costs` in its JSON). Where both apply, the bound is never less than what a run spends,
+  and on code with no `if` it is exactly that.
 - **The step hook.** `set_step_hook(fn, user)` is asked first and may grant more, for a
   time limit (grant 10,000 steps and check the clock each time it is asked) or a sampling
   profiler (read `top_frame()` in it).
@@ -867,6 +924,51 @@ fast: a boss-tuning harness, an economy harness. Packs give harnesses a structur
 - **Prefix** a pack's names with its subject (`boss.`, `combat.`); the reference and
   tuning panels group by prefix.
 
+## Events in data: who handles and who sends
+
+Gameplay written as data is often event-driven: a turret handles `damage`, a door handles
+`power_lost`. Dispatch only ever asks "does this object handle it?", so a handler for a
+message nobody sends, or one spelled `damge`, does nothing and says nothing. Baker answers the
+static questions about these couplings without adding anything to dispatch.
+
+- **Classes declare what they handle,** with `(@handles name...)` in `{class}` or `{extend}`
+  ([language](language.md#declaring-the-messages-a-class-handles-handles)). `check` warns at
+  a handler its class does not list.
+- **C++ declares what it sends.** Baker sees what script sends, but a `handle<M>()` call in
+  C++ leaves no trace, so the game registers its senders:
+
+  ```cpp
+  struct DamageMsg { static constexpr auto name = "damage"; int points; };
+
+  ctx.add_message<DamageMsg>("Dealt by weapons and hazards.");  // C++ sends it
+  ctx.sends("tick");  // the game loop's own ctx.call(obj, "tick"), untyped
+
+  struct Mine : baker::Object<Mine> {
+      static void bind(baker::Binder<Mine>& b) {
+          b.sends<DamageMsg>();  // optional: which types send it
+          b.sends("armed");      // a name a Mine sends with Context::call
+      }
+  };
+  ```
+
+  Each typed handler (`b.on<M>(...)`) of a type the Context knows registers M too: a typed
+  handler exists to be sent to. Registration is all it is: a message sent costs the same with
+  it or without. The names stay in a shipping build, where only the doc is dropped.
+- **`check` warns at a declared message nothing sends:** no script command sends it, no C++
+  message type is named so, no type declares it sends it, and the host does not. The script
+  senders are every `{object name ...}` in the trees given to one call whose object is a
+  named object, one the trees `{new}`, a variable, `$this` or a command's result: a send to an
+  object computed at run time counts. Give one call every file, so each send can silence a
+  declaration in another. Both findings are warnings: a dead subscription is not a broken
+  program.
+- **Asking.** The reference lists the registry, each message with what handles it
+  (`messages` in [its JSON](reference-json.md)); check's report lists the script sites that
+  send each message (`sends` in [its JSON](check-json.md)); and the kit's
+  [`messages NAME`](tools.md#messages) puts both together for a person at a shell.
+- **Without the game.** A tool that checks with the game's reference rather than its code
+  declares each entry of `messages` with `ctx.sends(name)`, and each method's `message` in
+  `tools::declare_type`'s `MethodDescription`, and gets the same findings.
+
 ## A developer console over `eval`
 
 `ctx.eval(text)` parses and runs a command and returns its value, or a located error with
@@ -913,9 +1015,9 @@ people. Two calls give it what it needs:
 
 ```
 > (1 {config.explain player.speed})
-{"schema":"baker.reply/1.2","id":1,"ok":true,"text":"...","value":[
+{"schema":"baker.reply/1.3","id":1,"ok":true,"text":"...","value":[
   {"layer":"default","value":4.5,"standing":"shadowed","file":"default.dta","line":3},
-  {"layer":"local","value":6,"standing":"wins","file":"local/me.dta","line":1}]}
+  {"layer":"local","value":6,"standing":"wins","file":"local/me.dta","line":1}],"steps":1}
 ```
 
 ## Threads
@@ -966,6 +1068,57 @@ frames. Other threads may read, on these terms:
   that thread's stack size ([Budgets for script you did not
   write](#budgets-for-script-you-did-not-write)).
 
+### Many Configs, one owner each
+
+A batch simulation, a server hosting many sessions, or a tool that checks many projects at
+once keeps a Config and a Context per worker, each made, changed, read and destroyed on its
+worker's thread, all running at once. That is safe, and it adds no lock to any lookup.
+The workers share only what is process-wide:
+
+- **The symbol table.** Any thread interns, and finding a name takes no lock; a name new to
+  the process takes the table's lock once. Workers that load the same stack find its names
+  already made after the first has. A load's `ParseLimits::max_new_symbols` counts names new
+  to the process, so what the other workers interned first counts as known.
+- **The default allocator**, which symbols, bound types and some small trees come from on
+  every thread. A replacement (`set_default_allocator`) must be thread-safe, and is set
+  before the first Baker call, so before the workers start.
+- **The hooks**, `set_fatal_handler` and `set_symbol_collision_handler`: set them before
+  starting the workers. A handler runs on the thread that failed, so it must be safe on any.
+- **Bound types' records** (`Object<T>`): built once, by the first thread that uses T, and
+  only read after. An object belongs to one Context.
+
+Everything else belongs to one owner: a Config's layers, sessions, macros, packs and trees; a
+Context's functions, variables, classes, Scheduler, budgets and sinks. The host's part:
+
+- **Give each Config its own `TweakRegistry`, or none.** `ConfigOptions::tweaks` defaults to
+  `TweakRegistry::global()`, and a registry is one live Config's: while one holds it,
+  another made on it binds no tweaks, says so to its warning handler, and answers
+  `tweaks_refused()`. Make each worker's tweaks in its registry:
+
+  ```cpp
+  baker::TweakRegistry registry;  // the worker's own
+  baker::Tweak<float> gravity{"world.gravity", 9.8f, {}, registry};
+  baker::Config cfg({.tweaks = &registry});  // or .tweaks = nullptr for no tweaks
+  ```
+
+- **With plain reference counts** (`BAKER_ATOMIC_REFCOUNT` off), **no tree crosses
+  threads**: each worker loads its own. With the default atomic counts, workers may read a
+  shared tree as above.
+- **Files that are written are one worker's.** Workers that share a `cache_dir`, or write
+  back to the same files, overwrite each other's writes: give each its own cache directory,
+  or build the caches before the workers start. Reading the same files is safe.
+- **A Context lives on one thread.** The first Context made on a thread is that thread's
+  fallback for a typed lookup (`find_int`, `get<T>`) of a value that is a command. Destroyed
+  on another thread, it leaves that fallback pointing at nothing.
+- **Several Contexts on one thread** each run their own script: every call into a Context
+  (`eval`, `run`, `call`, a message to a script handler, a script task) makes it the
+  current one until the call returns, so a native of one may call into another. Outside any
+  call, a typed lookup evaluates in the thread's first Context; name another with
+  `baker::Context::Scope scope(ctx);`. Each Context counts its stack budget from its own
+  outermost call, so one called from another's native adds to the stack the caller used:
+  keep the budgets' sum under the thread's stack.
+- **One console per port**: each `baker::host::Console` listens on its own.
+
 ## Agreeing on the data: lockstep, replays, saves
 
 Peers in a lockstep match send only their inputs and each computes the outcome, so they
@@ -985,6 +1138,43 @@ stacks apart that merge to the same values. `baker::digest(tree)` digests any tr
 and value, not by file, layout or comments; the encoding is fixed and documented in
 `array.hpp`. It finds a difference and is no defence against tampering: it is not a
 cryptographic hash.
+
+### Same inputs, same results
+
+Agreeing on the data is half of it; the other half is that evaluating it gives the same
+results. On the same build, everything Baker computes is a function of its inputs alone: the
+data and its layers, the script, the arguments, the functions you bind and the `dt` you tick.
+Parsing, merging, reads, script calls, objects and messages, tasks, the text of every value
+and the tools' JSON (timestamps aside, below) do not depend on addresses, on the allocator, on
+which thread runs them, on the order names were interned in, or on the clock. Baker's test
+suite checks this by running one corpus under two allocators, on two threads, in two
+processes that intern names in different orders, and comparing the output byte for byte.
+
+- **No built-in reads a clock or a random source.** Script's built-ins are control,
+  arithmetic, comparison and logic. A task waits on the `dt` you pass to `tick`. Clocks are
+  read only for metadata, never for a value: the Config's time source stamps the change
+  log and the journal (`time_ns`, `{config.journal}`) and times reloads (`{config.loop}`),
+  and a Context's times its call statistics. Set either with `set_time_source` to a fixed
+  clock when a replay compares those too. In the host kit, the console's `budget_ns` decides
+  how many requests one poll answers, not what the answers are, and `format
+  --baker-mint-ids`, which writes new IDs into data files, is the only user of a random
+  source.
+- **What is yours.** The functions you bind, and what they read (a native that reads a
+  clock or a random generator breaks it; bind a seeded one instead), the `dt` you tick, and
+  the step hook if it checks the time. The floating-point environment of the thread is
+  yours too: Baker assumes round-to-nearest with subnormals kept, so a thread that sets
+  flush-to-zero gets other results near zero.
+- **Across platforms.** Baker's own arithmetic is IEEE addition, subtraction,
+  multiplication and division (curves add an exact `fmod`), built without fused
+  multiply-adds and with no math library calls, and numbers print as the shortest text
+  that reads back exactly, the same on every platform and locale (every NaN as `nan`). So
+  the same data and script give the same values on every 64-bit platform Baker supports.
+  What can differ is what Baker does not compute: natives that call `sin` or `pow` get each
+  platform's math library, and the depth at which a script runs out of its stack budget
+  depends on each build's frame sizes.
+- **Names.** A `Symbol`'s identity and `index()` follow this process's interning, so
+  nothing Baker writes or orders depends on them, and a host that sends names writes their
+  hashes ([Stable IDs for names](#stable-ids-for-names)).
 
 ## Stable IDs for names
 

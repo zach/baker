@@ -1,4 +1,4 @@
-// eval_request and the reply form baker.reply/1.2.
+// eval_request and the reply form baker.reply/1.3.
 #include <doctest.h>
 #include <baker/script.hpp>
 #include <baker/std_interop.hpp>
@@ -9,17 +9,25 @@ using namespace baker;
 
 namespace {
 
-std::string reply(Context& ctx, std::string_view line) {
+// The reply, with its last field, "steps", taken out into `steps` (-1 for null).
+std::string reply(Context& ctx, std::string_view line, int64_t* steps = nullptr,
+                  const EvalLimits& limits = {}) {
     std::string out;
-    eval_request(ctx, line, string_out(out));
+    eval_request(ctx, line, string_out(out), limits);
     REQUIRE(!out.empty());
     CHECK(out.back() == '\n');
     CHECK(out.find('\n') == out.size() - 1);  // one line
     out.pop_back();
+    const size_t at = out.rfind(R"j(,"steps":)j");
+    REQUIRE(at != std::string::npos);
+    const std::string n = out.substr(at + 9, out.size() - 1 - (at + 9));
+    CHECK(n == (kStepBudget ? n : "null"));
+    if (steps) *steps = n == "null" ? -1 : std::stoll(n);
+    out.erase(at, out.size() - 1 - at);
     return out;
 }
 
-const std::string kHead = R"j({"schema":"baker.reply/1.2","id":)j";
+const std::string kHead = R"j({"schema":"baker.reply/1.3","id":)j";
 
 }  // namespace
 
@@ -78,4 +86,28 @@ TEST_CASE("a line that does not parse gets an error reply with a null id") {
     // Text that needs escaping stays one line.
     const std::string s = reply(ctx, "(4 \"tab\there\nquote \\\" end\")");
     CHECK(s.find('\n') == std::string::npos);
+}
+
+TEST_CASE("the reply says the steps the request spent, within the request's own budget") {
+    Context ctx;
+    REQUIRE(ctx.eval("{func fib ($n) {if {< $n 2} $n {+ {fib {- $n 1}} {fib {- $n 2}}}}}"));
+    int64_t steps = 0;
+    (void)reply(ctx, "(1 {+ 1 2})", &steps);
+    CHECK(steps == (kStepBudget ? 1 : -1));
+    (void)reply(ctx, "(2 {+ {+ 1 2} {+ 3 4}})", &steps);
+    CHECK(steps == (kStepBudget ? 3 : -1));
+    (void)reply(ctx, "{+ 1 2} {+ 3 4}", &steps);  // a whole line: both
+    CHECK(steps == (kStepBudget ? 2 : -1));
+    (void)reply(ctx, "(3 {+ 1", &steps);  // nothing ran
+    CHECK(steps == (kStepBudget ? 0 : -1));
+    if constexpr (!kStepBudget) return;
+    // A budget for the request: what ran out is named, and the Context's count goes on.
+    ctx.set_step_budget(10'000);
+    const std::string r = reply(ctx, "(4 {fib 20})", &steps, EvalLimits{.steps = 50});
+    CHECK(r.find(R"j("message":"the step budget of 50 ran out")j") != std::string::npos);
+    CHECK(steps == 50);
+    CHECK(ctx.steps_left() == 10'000 - 50);
+    (void)reply(ctx, "(5 {fib 5})", &steps, EvalLimits{.steps = 100});
+    CHECK(steps == 66);
+    CHECK(ctx.steps_left() == 10'000 - 116);
 }

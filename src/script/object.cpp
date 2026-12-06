@@ -133,6 +133,14 @@ void inherit(TypeRecord& r, const TypeRecord& b) {
         if (std::none_of(r.properties.begin(), r.properties.end(),
                          [&](const PropertyEntry& x) { return x.name == p.name; }))
             r.properties.push_back(p);
+    for (const SentMessage& m : b.sends) add_sends(r, m.name, m.type, m.fields);
+}
+
+void add_sends(TypeRecord& r, Symbol name, std::string_view message_type,
+               std::span<const ParamInfo> fields) {
+    for (SentMessage& m : r.sends)
+        if (m.name == name && (m.type == message_type || message_type.empty())) return;
+    r.sends.push_back(SentMessage{name, message_type, fields});
 }
 
 void set_create(TypeRecord& r, CreateObject create, DestroyObject destroy) {
@@ -282,6 +290,55 @@ const detail::TypeRecord* Context::Impl::type_named(Symbol name) const noexcept 
     return nullptr;
 }
 
+Vec<MessageInfo> Context::Impl::message_list() const {
+    Vec<MessageInfo> out(alloc);
+    auto add = [&](Symbol name, std::string_view type, std::span<const detail::ParamInfo> fields,
+                   std::string_view doc) {
+        for (MessageInfo& m : out)
+            if (m.name == name && m.type == type) {
+                if (!doc.empty()) m.doc = doc;
+                return;
+            }
+        out.push_back(MessageInfo{name, type, fields, doc});
+    };
+    for (const MessageRecord& m : messages) add(m.name, m.type, m.fields, m.doc.view());
+    for (const detail::TypeRecord* t : types) {
+        for (const detail::MethodEntry& m : t->methods)
+            if (!m.message.empty() && !m.overloads.empty())
+                add(m.name, m.message, m.overloads[0].params, {});
+        for (const detail::SentMessage& m : t->sends) add(m.name, m.type, m.fields, {});
+    }
+    for (const Symbol n : host_sends) add(n, {}, {}, {});
+    // A name sent untyped and also as a message type is the message type.
+    Vec<MessageInfo> listed(alloc);
+    for (const MessageInfo& m : out)
+        if (!m.type.empty() || std::none_of(out.begin(), out.end(), [&](const MessageInfo& o) {
+                return o.name == m.name && !o.type.empty();
+            }))
+            listed.push_back(m);
+    std::sort(listed.begin(), listed.end(), [](const MessageInfo& a, const MessageInfo& b) {
+        if (const int c = a.name.str().compare(b.name.str()); c != 0) return c < 0;
+        return a.type < b.type;
+    });
+    return listed;
+}
+
+bool Context::Impl::lists(Symbol cls, Symbol name) const {
+    auto own = [&](Symbol c) {
+        if (const ScriptClass* sc = script_class(c))
+            if (std::find(sc->handles.begin(), sc->handles.end(), name) != sc->handles.end())
+                return true;
+        return false;
+    };
+    if (own(cls)) return true;
+    const detail::TypeRecord* t = type_named(cls);
+    if (!t) return false;
+    // Methods are copied down from bases, so a base's typed handler is the type's too.
+    if (const detail::MethodEntry* m = t->method(name); m && !m->message.empty()) return true;
+    return std::any_of(t->bases.begin(), t->bases.end(),
+                       [&](const detail::TypeRecord* b) { return own(b->symbol); });
+}
+
 Str Context::Impl::class_name(const Slot& s) const {
     return s.script ? Str(s.script->name.str()) : s.object->type().name;
 }
@@ -358,6 +415,8 @@ Expected<void> Context::Impl::set_property(ObjectBase& o, Symbol name, const Nod
                                          Str(baker::type_name(value.type())),
                                      at.file(), at.line()));
     }
+    if (journaling) [[unlikely]]
+        note_param(o, name);
     if (!o.params_) o.params_ = detail::create<ObjectParams>(alloc, alloc);
     for (auto& [k, v] : o.params_->items)
         if (k == name) {
@@ -442,10 +501,7 @@ void Context::Impl::retire(Vec<ScriptClass::Handler>& handlers) {
     }
 }
 
-void Context::Impl::note_function(Symbol name) {
-    if (!in_autorun) return;
-    for (const SavedFunction& s : autorun_functions)
-        if (s.name == name) return;  // the first change keeps what was there before
+Context::Impl::SavedFunction Context::Impl::save_function(Symbol name) const {
     SavedFunction entry{
         name, false, Tier::Native, Status::Normal, {}, Str(alloc), Vec<detail::Overload>(alloc),
         {},   0};
@@ -458,40 +514,99 @@ void Context::Impl::note_function(Symbol name) {
         entry.overloads = f->overloads;
         entry.file = f->file;
         entry.line = f->line;
+        entry.cost = f->cost;
+        entry.cost_kind = f->cost_kind;
+        entry.evaluates_once = f->evaluates_once;
     }
-    autorun_functions.push_back(std::move(entry));
+    return entry;
+}
+
+Context::Impl::SavedClass Context::Impl::save_class(Symbol name) const {
+    SavedClass entry{name, Vec<ScriptClass::Handler>(alloc), Vec<Symbol>(alloc)};
+    if (const ScriptClass* c = script_class(name)) {
+        entry.handlers = c->handlers;
+        entry.handles = c->handles;
+        entry.declares = c->declares;
+        entry.existed = true;
+    }
+    return entry;
+}
+
+void Context::Impl::restore(SavedFunction& s) {
+    Function& f = function(s.name);
+    retire(f.overloads);  // a body of it may be running
+    if (s.existed) {
+        f.tier = s.tier;
+        f.status = s.status;
+        f.replacement = s.replacement;
+        f.doc = std::move(s.doc);
+        f.overloads = std::move(s.overloads);
+        f.file = s.file;
+        f.line = s.line;
+        f.cost = s.cost;
+        f.cost_kind = s.cost_kind;
+        f.evaluates_once = s.evaluates_once;
+    } else {
+        f.reset_cost();
+    }
+    f.refresh();
+}
+
+// `remove_new`: a class that did not exist is removed, not left empty. run_autorun leaves it
+// (an object its commands made may be of it); an atomic evaluation removes its objects too.
+void Context::Impl::restore(SavedClass& s, bool remove_new) {
+    ScriptClass* c = script_class(s.name);
+    if (!c) return;
+    retire(c->handlers);
+    if (remove_new && !s.existed) {
+        class_by_name[s.name.index()] = nullptr;
+        for (size_t i = 0; i < classes.size(); ++i)
+            if (classes[i].get() == c) {
+                retired_classes.push_back(std::move(classes[i]));
+                classes.erase(classes.begin() + static_cast<ptrdiff_t>(i));
+                unsettled = true;
+                break;
+            }
+        return;
+    }
+    c->handlers = std::move(s.handlers);
+    c->handles = std::move(s.handles);
+    c->declares = s.declares;
+}
+
+void Context::Impl::note_function(Symbol name) {
+    if (in_autorun) {
+        bool noted = false;  // the first change keeps what was there before
+        for (const SavedFunction& s : autorun_functions) noted = noted || s.name == name;
+        if (!noted) autorun_functions.push_back(save_function(name));
+    }
+    if (journaling) [[unlikely]] {
+        Undo u;
+        u.kind = Undo::Kind::Function;
+        u.index = static_cast<uint32_t>(journal_functions.size());
+        journal_functions.push_back(save_function(name));
+        journal.push_back(std::move(u));
+    }
 }
 
 void Context::Impl::note_class(Symbol name) {
-    if (!in_autorun) return;
-    for (const SavedClass& s : autorun_classes)
-        if (s.name == name) return;
-    SavedClass entry{name, Vec<ScriptClass::Handler>(alloc)};
-    if (const ScriptClass* c = script_class(name)) entry.handlers = c->handlers;
-    autorun_classes.push_back(std::move(entry));
+    if (in_autorun) {
+        bool noted = false;
+        for (const SavedClass& s : autorun_classes) noted = noted || s.name == name;
+        if (!noted) autorun_classes.push_back(save_class(name));
+    }
+    if (journaling) [[unlikely]] {
+        Undo u;
+        u.kind = Undo::Kind::Class;
+        u.index = static_cast<uint32_t>(journal_classes.size());
+        journal_classes.push_back(save_class(name));
+        journal.push_back(std::move(u));
+    }
 }
 
 void Context::Impl::retract_autorun() {
-    for (size_t i = autorun_functions.size(); i-- > 0;) {
-        SavedFunction& s = autorun_functions[i];
-        Function& f = function(s.name);
-        retire(f.overloads);  // a body of it may be running
-        if (s.existed) {
-            f.tier = s.tier;
-            f.status = s.status;
-            f.replacement = s.replacement;
-            f.doc = std::move(s.doc);
-            f.overloads = std::move(s.overloads);
-            f.file = s.file;
-            f.line = s.line;
-        }
-        f.refresh();
-    }
-    for (size_t i = autorun_classes.size(); i-- > 0;)
-        if (ScriptClass* c = script_class(autorun_classes[i].name)) {
-            retire(c->handlers);
-            c->handlers = std::move(autorun_classes[i].handlers);
-        }
+    for (size_t i = autorun_functions.size(); i-- > 0;) restore(autorun_functions[i]);
+    for (size_t i = autorun_classes.size(); i-- > 0;) restore(autorun_classes[i], false);
     autorun_functions.clear();
     autorun_classes.clear();
 }
@@ -499,6 +614,7 @@ void Context::Impl::retract_autorun() {
 void Context::Impl::settle() {
     retired_overloads.clear();
     retired_handlers.clear();
+    retired_classes.clear();
     unsettled = false;
     if (!ticking) self.sync();  // while a Scheduler ticks, removals wait for its sync point
 }
@@ -524,6 +640,22 @@ Node Context::object(Symbol name) const noexcept {
 void Context::add_type(const detail::TypeRecord& type) {
     if (std::find(impl_->types.begin(), impl_->types.end(), &type) == impl_->types.end())
         impl_->types.push_back(&type);
+}
+
+void Context::add_message_record(Symbol name, std::string_view type,
+                                 std::span<const detail::ParamInfo> fields, std::string_view doc) {
+    for (Impl::MessageRecord& m : impl_->messages)
+        if (m.name == name && m.type == type) {
+            m.doc = doc;
+            return;
+        }
+    impl_->messages.push_back(Impl::MessageRecord{name, type, fields, Str(doc)});
+}
+
+void Context::sends(Symbol name) {
+    if (std::find(impl_->host_sends.begin(), impl_->host_sends.end(), name) ==
+        impl_->host_sends.end())
+        impl_->host_sends.push_back(name);
 }
 
 Expected<Node> Context::call(const Node& object, Symbol method, std::span<const Node> args) {
@@ -563,6 +695,8 @@ Error Context::resolve_error(const Node& object, std::string_view type) const {
 
 Expected<void> Raw<Var>::store(Node v) const {
     if (cell_) {
+        if (Context::Impl& impl = ctx_->impl(); impl.journaling) [[unlikely]]
+            impl.note_cell(cell_);
         *cell_ = std::move(v);
         return {};
     }
@@ -595,9 +729,26 @@ bool Raw<Var>::is_set() const noexcept {
 namespace {
 
 // The handlers of {class Name handler...} or {extend Name handler...}, from argument 1 on.
-Expected<void> read_handlers(Args& a, Context::Impl& impl, Vec<ScriptClass::Handler>& out) {
+// An @ array is metadata, never a handler: (@handles name...) adds its names to
+// `handles` and sets `declares`; any other is skipped.
+Expected<void> read_handlers(Args& a, Context::Impl& impl, Vec<ScriptClass::Handler>& out,
+                             Vec<Symbol>& handles, bool& declares) {
+    static const Symbol at_handles("@handles");
     for (size_t i = 1; i < a.size(); ++i) {
         const Array* h = a.raw(i).try_array();
+        if (h && !h->empty() && h->tag().is_meta()) {
+            if (h->tag() != at_handles) continue;
+            declares = true;
+            for (size_t k = 1; k < h->size(); ++k) {
+                const auto n = (*h)[k].try_sym();
+                if (!n)
+                    return Unexpected(
+                        a.error("(@handles name...) lists message names", ErrorCode::Syntax));
+                if (std::find(handles.begin(), handles.end(), *n) == handles.end())
+                    handles.push_back(*n);
+            }
+            continue;
+        }
         if (!h || h->empty() || (*h)[0].type() != Type::Symbol)
             return Unexpected(
                 a.error("a handler is (method ($params...) body...)", ErrorCode::Syntax));
@@ -631,7 +782,8 @@ void register_object_builtins(Context& ctx) {
         Context::Impl& impl = a.context().impl();
         auto cls = Own<ScriptClass>::make(impl.alloc, impl.alloc);
         cls->name = name;
-        if (auto r = read_handlers(a, impl, cls->handlers); !r) return Unexpected(r.error());
+        if (auto r = read_handlers(a, impl, cls->handlers, cls->handles, cls->declares); !r)
+            return Unexpected(r.error());
         impl.note_class(name);
         if (name.index() >= impl.class_by_name.size()) impl.class_by_name.resize(name.index() + 1);
         if (ScriptClass* old = impl.class_by_name[name.index()]) {
@@ -653,6 +805,8 @@ void register_object_builtins(Context& ctx) {
         const Symbol name = *a.raw(0).try_sym();
         Context::Impl& impl = a.context().impl();
         ScriptClass* cls = impl.script_class(name);
+        const bool made_now = !cls;
+        if (made_now && impl.type_named(name)) impl.note_class(name);  // before it is made
         if (!cls) {
             const detail::TypeRecord* native = impl.type_named(name);
             if (!native)
@@ -668,9 +822,16 @@ void register_object_builtins(Context& ctx) {
             impl.classes.push_back(std::move(made));
         }
         Vec<ScriptClass::Handler> added(impl.alloc);
-        if (auto r = read_handlers(a, impl, added); !r) return Unexpected(r.error());
-        impl.note_class(name);
+        Vec<Symbol> handles(impl.alloc);
+        bool declares = false;
+        if (auto r = read_handlers(a, impl, added, handles, declares); !r)
+            return Unexpected(r.error());
+        if (!made_now) impl.note_class(name);
         impl.retire(cls->handlers);
+        cls->declares = cls->declares || declares;  // (@handles ...) adds to the set
+        for (const Symbol n : handles)
+            if (std::find(cls->handles.begin(), cls->handles.end(), n) == cls->handles.end())
+                cls->handles.push_back(n);
         for (ScriptClass::Handler& h : added) {
             ScriptClass::Handler* same = nullptr;
             for (ScriptClass::Handler& old : cls->handlers)
@@ -687,15 +848,19 @@ void register_object_builtins(Context& ctx) {
              "`{class Name (method ($params...) body...) ...}`: script handlers. If `Name` is a "
              "bound C++ type, they apply to its objects and are tried before its C++ methods; "
              "otherwise `Name` is a script class for `new`. In a handler, `$this` is the "
-             "object and `[name]` its property or parameter.")
-            .usage("{class Name (method ($params...) body...)...}");
+             "object and `[name]` its property or parameter. `(@handles name...)` declares "
+             "the messages the class handles, for `check`; dispatch never reads it.")
+            .usage("{class Name (method ($params...) body...)...}")
+            .evaluates_once();  // a handler's body is not run
     if (auto r = ctx.func("extend", extend_class))
         r->doc(
              "`{extend Name (method ($params...) body...) ...}`: adds script handlers to a class, "
              "replacing only those of the same name, so another file (a task pack) can add one. "
              "`Name` is a `{class}` or a bound C++ type. Run it after the `{class}`: a "
-             "redefinition replaces every handler.")
-            .usage("{extend Name (method ($params...) body...)...}");
+             "redefinition replaces every handler. A `(@handles name...)` adds to the class's "
+             "declared messages.")
+            .usage("{extend Name (method ($params...) body...)...}")
+            .evaluates_once();
 
     // {new Class [name] (param value)...}
     auto make = [](Args a) -> Expected<Node> {
@@ -726,6 +891,8 @@ void register_object_builtins(Context& ctx) {
             impl.destroy_owned(object);
             return Unexpected(a.error(Str(node.error().message()), ErrorCode::Refused));
         }
+        if (impl.journaling) [[unlikely]]
+            impl.note_made(node->object_handle());
         for (; i < a.size(); ++i) {
             const Array* p = a.raw(i).try_array();
             Expected<void> r;
@@ -748,7 +915,8 @@ void register_object_builtins(Context& ctx) {
         r->doc(
              "`{new Class [name] (param value)...}`: creates an object of a script class or of "
              "a default-constructible bound type, owned by the Context, and returns it.")
-            .usage("{new Class [name] (param value)...}");
+            .usage("{new Class [name] (param value)...}")
+            .evaluates_once();  // each parameter's value once
 
     auto destroy = [](Context& c, Node object) -> Expected<Node> {
         Context::Impl& impl = c.impl();

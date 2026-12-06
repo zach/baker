@@ -1,6 +1,7 @@
 // A game binary for the host kit's commands: two script functions, the kit's
 // commands, and one command of its own, as a game's main would have them.
 #include <baker/host/commands.hpp>
+#include <baker/object.hpp>
 #include <baker/parse.hpp>
 #if BAKER_TEST_GAME_VIEWS
 #include "tables.hpp"  // generated from the stack's shapes by the build
@@ -12,6 +13,20 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+// A typed message, a type that sends it and one that handles it, for `messages`.
+struct AlarmMsg {
+    static constexpr auto name = "alarm";
+    int level;
+};
+struct Sensor : baker::Object<Sensor> {
+    static void bind(baker::Binder<Sensor>& b) { b.sends<AlarmMsg>(); }
+};
+struct Guard : baker::Object<Guard> {
+    static void bind(baker::Binder<Guard>& b) {
+        b.on<AlarmMsg>([](Guard&, const AlarmMsg&) {});
+    }
+};
 
 int main(int argc, char** argv) {
     auto line = baker::host::parse_command_line(argc, argv);
@@ -34,6 +49,10 @@ int main(int argc, char** argv) {
         (void)ctx.func("spawn", [](baker::Symbol, int64_t n) { return n; });
         ctx.global("score", baker::Node(int64_t{0}), "The score.");
         ctx.global("ticks", baker::Node(int64_t{0}), "The steps taken.");
+        ctx.add_type<Sensor>();
+        ctx.add_type<Guard>();
+        ctx.add_message<AlarmMsg>("Raised by a sensor.");
+        ctx.sends("tick");  // the game's loop calls {object tick} from C++
     };
     hooks.reset = [](baker::Context& ctx, uint64_t seed) {
         ctx.var("score") = baker::Node(static_cast<int64_t>(seed * 10));

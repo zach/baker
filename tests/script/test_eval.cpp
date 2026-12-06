@@ -385,7 +385,7 @@ TEST_CASE("the step budget: a call a step, the same on every run, refilled by a 
     const auto r = ctx.eval("{fib 30}");
     REQUIRE_FALSE(r);
     CHECK(r.error().code() == ErrorCode::Limit);
-    CHECK(r.error().message() == "the step budget ran out (Context::set_step_budget)");
+    CHECK(r.error().message() == "the step budget of 1000 ran out");
     CHECK(ctx.steps_left() == 0);
     CHECK_FALSE(ctx.eval("{tick}"));
     ctx.set_step_budget(Context::kUnlimitedSteps);
@@ -430,6 +430,178 @@ TEST_CASE("the step budget: a call a step, the same on every run, refilled by a 
     CHECK(ctx.steps_left() == 49);  // 40 set, 10 granted, 1 spent
     ctx.set_step_hook(nullptr);
     ctx.set_step_budget(Context::kUnlimitedSteps);
+}
+
+TEST_CASE("an evaluation's own budget nests in the Context's, and is hard") {
+    Context ctx;
+    ok(ctx.eval("{func fib ($n) {if {< $n 2} $n {+ {fib {- $n 1}} {fib {- $n 2}}}}}"));
+    auto commands = [](const char* text) {
+        auto root = ok(read_string(text, "limits.dta"));
+        return std::vector<Node>(root->begin(), root->end());
+    };
+    const auto call = commands("{fib 20}");
+    const auto small = commands("{fib 5}");  // 66 steps: 15 fib, if, <; 7 +, 14 -
+    if constexpr (!kStepBudget) {            // nothing is counted, so nothing is enforced
+        CHECK(ok(ctx.eval(call[0], EvalLimits{.steps = 10})).try_int() == 6765);
+        return;
+    }
+    // The evaluation runs on the smaller of its budget and the Context's, and what it spends
+    // comes off both.
+    ctx.set_step_budget(1000);
+    CHECK(ok(ctx.eval(small[0], EvalLimits{.steps = 100})).try_int() == 5);
+    CHECK(ctx.steps_left() == 1000 - 66);
+    CHECK(ok(ctx.run(small, EvalLimits{.steps = 66})).try_int() == 5);  // exactly enough
+    CHECK(ctx.steps_left() == 1000 - 132);
+
+    // Its own budget runs out: a Limit error naming it, at the call that ran out, and the
+    // Context keeps what it had beyond it, so the next call runs.
+    auto r = ctx.eval(call[0], EvalLimits{.steps = 40});
+    REQUIRE_FALSE(r);
+    CHECK(r.error().code() == ErrorCode::Limit);
+    CHECK(r.error().message() == "the step budget of 40 ran out");
+    CHECK_FALSE(r.error().stack().empty());
+    CHECK(ctx.steps_left() == 1000 - 132 - 40);
+    CHECK(ok(ctx.eval(small[0])).try_int() == 5);
+
+    // The Context's runs out first: its budget is named, and its count is left at 0.
+    ctx.set_step_budget(30);
+    r = ctx.eval(call[0], EvalLimits{.steps = 100});
+    REQUIRE_FALSE(r);
+    CHECK(r.error().message() == "the step budget of 30 ran out");
+    CHECK(ctx.steps_left() == 0);
+
+    // The hook is asked when the Context's count runs out, never for the evaluation's own.
+    struct Asked {
+        int times = 0;
+    } asked;
+    ctx.set_step_hook(
+        [](void* user, Context&) -> uint64_t {
+            ++static_cast<Asked*>(user)->times;
+            return 20;
+        },
+        &asked);
+    ctx.set_step_budget(10'000);
+    r = ctx.eval(call[0], EvalLimits{.steps = 50});
+    CHECK_FALSE(r);
+    CHECK(asked.times == 0);
+    CHECK(ctx.steps_left() == 10'000 - 50);
+    // The Context's runs out inside the evaluation: the hook's grants count against the
+    // evaluation's budget too, and the error names the evaluation's, which ran out last.
+    ctx.set_step_budget(10);
+    r = ctx.eval(call[0], EvalLimits{.steps = 50});
+    REQUIRE_FALSE(r);
+    CHECK(r.error().message() == "the step budget of 50 ran out");
+    CHECK(asked.times == 2);       // at 10 and at 30; the evaluation's ran out at 50
+    CHECK(ctx.steps_left() == 0);  // 10 + 20 + 20 granted, 50 spent
+    // With grants the Context's runs out, and its budget, grants included, is named.
+    asked.times = 0;
+    ctx.set_step_hook(
+        [](void* user, Context&) -> uint64_t {
+            return ++static_cast<Asked*>(user)->times <= 2 ? 20 : 0;
+        },
+        &asked);
+    ctx.set_step_budget(10);
+    r = ctx.eval(call[0], EvalLimits{.steps = 1000});
+    REQUIRE_FALSE(r);
+    CHECK(r.error().message() == "the step budget of 50 ran out");
+    CHECK(asked.times == 3);
+    ctx.set_step_hook(nullptr);
+
+    // Nested: a native evaluates with a budget of its own inside a budgeted evaluation. The
+    // inner stop leaves the outer evaluation running, and every level is charged.
+    REQUIRE(ctx.func("sandbox", [](Args args) -> Expected<Node> {
+        Context& c = args.context();
+        auto inner = c.eval(args.raw(0), EvalLimits{.steps = 10});
+        return Node(inner ? int64_t{1} : int64_t{0});
+    }));
+    ctx.set_step_budget(1000);
+    const auto nested = commands("{+ {sandbox {fib 20}} {sandbox {fib 1}}}");
+    CHECK(ok(ctx.eval(nested[0], EvalLimits{.steps = 100})).try_int() == 1);
+    // +, two sandboxes, 10 spent by the first, 3 by the second ({fib 1}: fib, if, <)
+    CHECK(ctx.steps_left() == 1000 - 16);
+    // The outer budget is smaller than the inner one: the outer's is named, and the inner
+    // evaluation fails with it.
+    ctx.set_step_budget(1000);
+    r = ctx.eval(commands("{sandbox {fib 20}}")[0], EvalLimits{.steps = 5});
+    CHECK(ok(r).try_int() == 0);     // the inner one failed
+    CHECK(ctx.steps_left() == 995);  // all 5 spent: 1 by sandbox, 4 by the inner fib
+    ctx.set_step_budget(Context::kUnlimitedSteps);
+}
+
+TEST_CASE("a native's declared cost, and what it spends for its data") {
+    Context c2;
+    auto r = c2.func("path_find", [](int64_t n) { return n * 2; });
+    REQUIRE(r);
+    r->cost(40);
+    REQUIRE(c2.func("walk", [](Args a) -> Expected<Node> {
+        auto n = a.get<int64_t>(0);
+        if (!n) return Unexpected(std::move(n).error());
+        if (auto spent = a.spend(static_cast<uint64_t>(*n)); !spent)
+            return Unexpected(std::move(spent).error());
+        return Node(*n);
+    }));
+    if constexpr (!kStepBudget) {  // nothing counted, nothing charged
+        c2.set_step_budget(1);
+        CHECK(ok(c2.eval("{path_find {walk 1000}}")).try_int() == 2000);
+        return;
+    }
+    // A call of a cost-40 native spends 40, and its arguments their own.
+    c2.set_step_budget(1000);
+    CHECK(ok(c2.eval("{path_find {+ 1 2}}")).try_int() == 6);
+    CHECK(c2.steps_left() == 1000 - 41);
+    // A native spends for its data: 1 for the call, then what it says.
+    c2.set_step_budget(1000);
+    CHECK(ok(c2.eval("{walk 300}")).try_int() == 300);
+    CHECK(c2.steps_left() == 1000 - 301);
+    // Spending past the budget fails as a call does: Limit, the budget named, at the call.
+    auto e = c2.eval("{walk 800}", "mod.dta");
+    REQUIRE_FALSE(e);
+    CHECK(e.error().code() == ErrorCode::Limit);
+    CHECK(e.error().message() == "the step budget of 1000 ran out");
+    CHECK(e.error().file() == "mod.dta");
+    CHECK(c2.steps_left() == 0);
+    // A call that costs more than is left fails, and leaves nothing.
+    c2.set_step_budget(30);
+    e = c2.eval("{path_find 1}");
+    REQUIRE_FALSE(e);
+    CHECK(e.error().message() == "the step budget of 30 ran out");
+    CHECK(c2.steps_left() == 0);
+    // ... unless the hook grants enough; it is asked with what is left.
+    struct Seen {
+        uint64_t left = 0;
+    } seen;
+    c2.set_step_hook(
+        [](void* user, Context& c) -> uint64_t {
+            static_cast<Seen*>(user)->left = c.steps_left();
+            return 50;
+        },
+        &seen);
+    c2.set_step_budget(30);
+    CHECK(ok(c2.eval("{path_find 1}")).try_int() == 2);
+    CHECK(seen.left == 30);
+    CHECK(c2.steps_left() == 40);  // 30 + 50 - 40
+    c2.set_step_hook(nullptr);
+    // Within an evaluation's own budget: the cost counts against it, and it is hard.
+    REQUIRE(c2.eval("{func twice () {path_find 1} {path_find 2}}"));
+    c2.set_step_budget(1000);
+    const auto twice = ok(read_string("{twice}", "t.dta"));
+    e = c2.eval((*twice)[0], EvalLimits{.steps = 60});
+    REQUIRE_FALSE(e);
+    CHECK(e.error().message() == "the step budget of 60 ran out");
+    CHECK(c2.steps_left() == 1000 - 60);
+    CHECK(ok(c2.eval((*twice)[0], EvalLimits{.steps = 81})).try_int() == 4);
+    // A script function that replaces the native costs a call again, and run_autorun's
+    // retraction brings the native's cost back with it.
+    auto layer = ok(read_string("{override path_find ($n) $n}", "layer.dta"));
+    CHECK(c2.run_autorun(std::vector<Node>(layer->begin(), layer->end())).empty());
+    c2.set_step_budget(100);
+    CHECK(ok(c2.eval("{path_find 5}")).try_int() == 5);
+    CHECK(c2.steps_left() == 99);
+    CHECK(c2.run_autorun({}).empty());
+    c2.set_step_budget(100);
+    CHECK(ok(c2.eval("{path_find 5}")).try_int() == 10);
+    CHECK(c2.steps_left() == 60);
+    c2.set_step_budget(Context::kUnlimitedSteps);
 }
 
 // --- The operators as a vocabulary: variadic, chained, assigning ---
